@@ -1,0 +1,187 @@
+# Handoff: hyperstereo FPV
+
+*Status as of commit `7bb2225` on branch `phase0-sim`, December 2026.*
+
+## 1. What this project is
+
+Two quadcopters fly side by side, and each one feeds one eye of an FPV headset. Because
+the cameras are 50–200 m apart instead of 63 mm, the world looks 800–3,200× smaller:
+mountains look like a tabletop model. The pilot flies an imaginary point midway between
+the drones (the "virtual vehicle"), sets the distance between them (the baseline, B), and
+rotates the pair to look in a new direction. GPS position hold handles wind. The idea comes
+from [xkcd 941](https://xkcd.com/941/).
+
+The project plan has six phases:
+
+| Phase | Goal | Status |
+|---|---|---|
+| 0. Simulation | Controller, stereo pipeline, comfort limits, all in sim | **Mostly done** (see §3) |
+| 1. Ground stereo rig + raw recording | Two tripod cameras about 50 m apart, real images through the pipeline | Not started |
+| 2. Single drone | Gimbal, camera, video link, onboard recording | Not started |
+| 3. Formation, no video | Two real drones flying the controller | Not started (validated against ArduPilot SITL) |
+| 4. Integration at B = 50 m | Full system, 10+ min comfortable viewing | Not started |
+| 5. Extend to the maximum baseline | Now 200 m | Not started |
+| 6. Pilot-facing recording | Export rectified 3D video | Not started |
+
+## 2. Decisions made so far
+
+| Decision | Choice | Why / where |
+|---|---|---|
+| Rotation | Fade to 2D, fly an arc around the center, settle, fade back to stereo | Separation never drops below B during the turn; the pilot never sees a misaligned pair |
+| 2D source during maneuvers | Fixed: left camera (right camera if the left drone has faulted) | Simplest; revisit once a headset is in the loop |
+| Baseline range | **50–200 m** (`ControllerConfig.baseline_max_m`) | Raised from 100 m. 500 m was evaluated and rejected for now: `docs/eval-baseline-500m.md` |
+| Baseline changes | ≤5 m flown live in stereo; larger ones go through the fade/transit/settle sequence | `live_baseline_max_delta_m` |
+| Recording | Raw per-drone recording early (Phase 1) as a dev tool; pilot-facing 3D export last (Phase 6) | |
+| Flight stack | ArduPilot (ArduCopter 4.5), GUIDED-mode position targets over MAVLink | `hyperstereo/sitl.py` |
+
+## 3. What exists (Phase 0)
+
+### Code map
+
+| Path | Purpose |
+|---|---|
+| `hyperstereo/controller.py` | Formation controller and state machine: IDLE → ASSEMBLING → SETTLING → FADING_IN → STEREO ⇄ FADING_OUT → TRANSIT, plus RECOVERING → LANDED and the HOLD failsafe. Pure logic, no I/O. |
+| `hyperstereo/geometry.py` | Frames (NEU metres, compass headings) and formation slot math |
+| `hyperstereo/config.py` | Every tunable value: controller, comfort model, camera, simulator |
+| `hyperstereo/sim.py` | Built-in multirotor and gimbal sim: wind, gusts, GPS drift, compass bias, gimbal bias, lag and jitter |
+| `hyperstereo/sitl.py` | The same backend interface, driving two ArduCopter SITL instances |
+| `hyperstereo/terrain.py` | Procedural landscape and CPU raymarcher (images plus true depth) |
+| `hyperstereo/stereo.py` | Feature rectifier, convergence, ground mask, side-by-side composition, ground-truth comfort metrics |
+| `hyperstereo/runner.py` | Runs a scripted scenario, with optional rendered 3D video and scoring |
+| `hyperstereo/sweep.py` | Comfort sweeps across baseline, lens and altitude |
+| `hyperstereo/live.py` + `hyperstereo/viewer/` | Real-time viewer: Python server plus a three.js browser page (gamepad or keyboard) |
+| `scenarios/*.json` | `tour`, `fault`, `sitl_short`, `b500` |
+| `scripts/start_sitl.sh` | Starts two SITL instances (TCP 5760 for left, 5770 for right) |
+| `tests/` | 21 tests: controller, stereo pipeline, live server |
+| `docs/eval-baseline-500m.md` | Long-baseline evaluation |
+
+How to run everything is in `README.md`.
+
+### Validated results
+
+- **Built-in sim, tour scenario** (wind 6 m/s plus gusts, 1 m GPS noise): 4 maneuvers, no
+  holds, landed. Over the whole flight: vertical misalignment median 0.05°, divergence 0°,
+  every frame shown in stereo had image lock.
+- **ArduPilot SITL (two real ArduCopter instances):**
+  - Tour: 4 maneuvers, no holds, landed by LAND mode.
+  - Stereo: worst vertical error 0.10°, worst divergence 0.03°.
+  - Fault scenario: HOLD, resume at the interrupted heading, back to stereo, landed.
+- **Real-time viewer:** launch, assembly, stereo, rotation, fault/HOLD/resume, reset, and
+  all view modes (SBS, anaglyph, 2D, cross-eyed) were tested in headless Chromium.
+  **It hasn't been tested with a physical gamepad, a GPU or a headset.**
+
+### Key findings (details in README "Phase 0 findings")
+
+1. **Yaw mismatch is the dangerous error.** Compass and gimbal yaw bias (1–2°) can make
+   the eyes diverge. The current fix predicts feature distances from a terrain elevation
+   model (DEM) and corrects yaw as a rotation.
+2. **Vertical alignment is easy.** Feature-based rectification takes vertical error
+   below 0.06°.
+3. **Near ground limits the usable frame.** Anything nearer than about 12–16 × B must be
+   masked, which is 30–50% of the frame at 50–100 m.
+4. **Real ArduCopter is slower than the sim.** Assembly takes 65–95 s; a 180° rotation
+   at 100 m leaves a 34 s gap with no stereo.
+5. **At 200 m the pipeline is marginal:** up to 9% unmasked uncomfortable parallax and up
+   to 0.28° divergence. At 500 m it fails (`docs/eval-baseline-500m.md`).
+
+## 4. Known gaps and caveats
+
+| Gap | Impact | Fix (see roadmap) |
+|---|---|---|
+| **Needs terrain data for the flying site.** Yaw correction uses a DEM (`auto_convergence(depth_fn=...)`) | You can't fly somewhere new without loading elevation data first; without it divergence reached 0.3–0.6° in tests | R1 |
+| Ground mask assumes flat ground at height above launch | Hills above the horizon go unmasked; wrong if the site is higher or lower than launch | R2, R3 |
+| Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
+| The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
+| SITL has no gimbal; `GimbalModel` stands in | Real gimbal behaviour unvalidated | Phase 2 |
+| Synthetic terrain, haze and textures | Feature matching on real imagery is untested | Phase 1 |
+| Takes about 50 s of real time to reach stereo in the live viewer | Slow iteration when testing in a headset | Optional fast-start mode |
+| `phase0-sim` is the repo's only and default branch | There's no `main` for pull requests | Rename or create `main` |
+
+## 5. Roadmap
+
+### Next up (finish Phase 0)
+
+- **R0. Headset and gamepad trials.**
+  1. Run `python -m hyperstereo.live` on a machine with a GPU, an SBS headset and a gamepad.
+  2. Rate comfort per baseline in `out/sweep/results.csv` (regenerate it with `python -m hyperstereo.sweep`).
+  3. Tune `ComfortConfig` to match.
+
+  Questions to answer:
+  - Is 200 m comfortable?
+  - Is the ground mask acceptable, or should the stereo be letterboxed?
+  - What camera pitch is preferred?
+  - Is a fixed 2D source during maneuvers OK?
+- **R1. Remove the terrain-data dependency: the drones sight each other.** With RTK on
+  both drones, the vector between them is known to about 0.01°. During TRANSIT (already
+  in 2D), each gimbal turns 90° to sight the other drone's LED strobe, measures its
+  bearing, then turns back. That calibrates each camera's yaw and pitch with no terrain
+  data and no compass. Prototype in sim:
+  1. Add a CALIBRATING state between TRANSIT and SETTLING.
+  2. Simulate beacon-bearing noise (about 0.02°) and gimbal encoder error (about 0.05°).
+  3. Drive convergence from the calibrated yaw.
+  4. Re-run the tour and the 50–200 m sweeps with `depth_fn=None`.
+
+  Target: divergence < 0.05° at every baseline. Backup: dual-antenna GNSS heading
+  (ArduPilot "GPS for yaw").
+- **R2. Mask from the stereo pair's own depth.** Once yaw is known (R1), measure
+  disparity directly from the rectified pair (dense stereo matching on a companion
+  computer, e.g. a Jetson) and mask where it exceeds the limit. This replaces the
+  flat-ground mask and the proposed DEM mask.
+- **R3. Height above ground from a downward rangefinder.** Replaces the "same height as
+  launch" assumption in the mask.
+- **R4. Baseline cap based on the view.** Limit B to the median measured scene distance
+  divided by 12, so a long baseline can't be selected while looking at a nearby ridge.
+
+### Pipeline improvements
+
+- **R5.** Rectifier for wide parallax: weight distant features, and reject matches whose
+  disparity doesn't fit their depth. Needed for 200 m.
+- **R6.** Frame-sync model: timestamp skew between the two video streams isn't
+  simulated yet (it was assumed zero).
+- **R7.** Live viewer: run the real rectifier and lock check on rendered frames (GPU
+  readback), so live testing exercises lock loss.
+- **R8.** Faster maneuvers: tune transit speed and settle tolerances against ArduCopter
+  (WPNAV speeds, climb rate), and consider rotating while keeping one camera's 2D view
+  steady (the "pivot" option).
+
+### Toward hardware (Phases 1–3)
+
+- **Phase 1:** two tripod cameras on a known baseline, with GPS-timestamped recording.
+  Run the offline pipeline (`stereo.py`) on real footage, and replay recordings through
+  the rectifier.
+- **Phase 2:** one drone with a 3-axis gimbal, a global-shutter camera, a digital video link and
+  onboard raw recording. Validate `GimbalModel` assumptions (bias, lag, jitter).
+- **Phase 3:** two drones with RTK and strobes, flying `controller.py` through the
+  `sitl.py` MAVLink path pointed at real vehicles. Test failsafes and wind.
+
+Indicative hardware per drone: an ArduPilot-capable quad (X500 class), RTK GNSS, a 3-axis
+gimbal, a global-shutter camera, a digital video link and an LED strobe. On the ground: an
+RTK base station, a laptop or Jetson ground station, and an SBS headset.
+
+### Regulatory and operations (US)
+
+- Flying two drones with one pilot needs a Part 107.35 waiver.
+- Part 107.31 visual line of sight: at 200 m the drones are 100 m either side of the pilot,
+  so plan on a visual observer.
+- Keep within 400 ft (about 120 m) above ground.
+
+## 6. Environment notes
+
+- **Python:** 3.10+. `pip install numpy scipy opencv-python-headless pymavlink aiohttp pytest`.
+- **ArduPilot SITL** (for `--sitl`):
+  ```bash
+  git clone --branch Copter-4.5 --recursive https://github.com/ArduPilot/ardupilot
+  ```
+  ```bash
+  pip install dronecan empy==3.3.4 future pexpect
+  ```
+  ```bash
+  cd ardupilot && ./waf configure --board sitl && ./waf copter
+  ```
+  Then `ARDUPILOT=... scripts/start_sitl.sh 3` (3× speed).
+- **Cloud sessions:** a personal Claude Code environment named "hyperstereo" has a setup
+  script that installs the Python dependencies. It doesn't build ArduPilot (about 6 min).
+- **Rendering** is CPU-only and slow (about 1–3 s per frame). Use `--fps 1` or `2` for
+  scenario videos.
+- **Generated outputs** go to `out/`, which git ignores. Regenerate them with the README
+  commands.

@@ -6,6 +6,8 @@ repository is the Phase 0 simulation. It covers the formation controller and ste
 state machine, a flight and gimbal simulator, a synthetic landscape renderer, the
 stereo pipeline, and comfort metrics scored against ground truth.
 
+**Picking this up?** Start with [`docs/HANDOFF.md`](docs/HANDOFF.md) for status, known gaps and the roadmap.
+
 ## Layout
 
 | Module | What it does |
