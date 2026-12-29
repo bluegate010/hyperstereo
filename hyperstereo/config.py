@@ -34,6 +34,17 @@ class ControllerConfig:
     waypoint_tol_m: float = 1.5
     recovery_final_alt_m: float = 5.0     # hand over to autopilot LAND below this
 
+    # Yaw calibration by mutual sighting (docs/yaw-calibration.md). Each gimbal pans to
+    # sight the other drone's strobe; with RTK the bearing between the drones is known,
+    # so the difference calibrates camera yaw without terrain data or a trusted compass.
+    calibrate: bool = True
+    calib_pan_deg: float = 90.0           # left camera pans right, right camera pans left
+    calib_point_tol_deg: float = 0.1      # gimbal must be this close to the sighting angle
+    calib_dwell_s: float = 1.0            # time spent collecting strobe bearings
+    calib_min_samples: int = 5
+    calib_timeout_s: float = 8.0          # give up and keep the previous calibration
+    calib_interval_s: float = 0.0         # >0: leave stereo to recalibrate after this long (heading drift)
+
     # Safety
     min_separation_m: float = 6.0         # 3D; violation -> HOLD with vertical split
     hold_vertical_split_m: float = 8.0
@@ -81,6 +92,15 @@ class SimConfig:
     gimbal_jitter_deg: float = 0.05
     gimbal_tau_s: float = 0.15
     gimbal_rate_coupling: float = 0.01    # residual deg per deg/s of vehicle body rate
+    gimbal_encoder_sigma_deg: float = 0.05  # pan-angle-dependent yaw error: std of (error at 90 deg
+                                            # pan) - (error at 0 deg pan); limits calibration transfer
+    compass_drift_sigma_deg: float = 0.2  # slow heading-reference wander (OU) on top of the fixed bias
+    compass_drift_tau_s: float = 600.0
+    # Strobe sighting (yaw calibration)
+    beacon_rate_hz: float = 10.0          # strobe detections per second
+    beacon_centroid_sigma_deg: float = 0.01  # per-detection angle noise (sub-pixel centroid)
+    beacon_offset_sigma_m: float = 0.01   # unknown strobe-to-GPS-antenna offset, per axis
+    beacon_fov_deg: float = 50.0          # strobe must be inside this cone to be detected
     # Vehicle dynamics
     max_h_speed_mps: float = 12.0
     max_v_speed_mps: float = 3.0

@@ -46,7 +46,7 @@ class FeatureRectifier:
     """Estimates right-vs-left camera rotation from ORB matches (vertical residuals only)."""
 
     def __init__(self, K: np.ndarray, min_inliers: int = 40, max_resid_px: float = 1.0,
-                 smoothing: float = 0.5):
+                 smoothing: float = 0.5, max_angle_deg: float = 5.0):
         self.K = K
         self.Kinv = np.linalg.inv(K)
         self.orb = cv2.ORB_create(nfeatures=1500, fastThreshold=10)
@@ -54,14 +54,21 @@ class FeatureRectifier:
         self.min_inliers = min_inliers
         self.max_resid_px = max_resid_px
         self.smoothing = smoothing
+        # Gimbals hold each camera within a couple of degrees, so a larger fitted angle is a
+        # degenerate fit (yaw is weakly constrained by vertical residuals), not a real pose.
+        self.max_angle = np.radians(max_angle_deg)
         self.prev: np.ndarray | None = None
         self.rng = np.random.default_rng(0)
 
     def _norm(self, pts):
         return (pts - self.K[[0, 1], [2, 2]]) / self.K[0, 0]
 
-    def _solve_lin(self, xl, yl, xr, yr):
+    def _solve_lin(self, xl, yl, xr, yr, yaw=None):
         # dy = y_l - y_r ~= -a(1+y^2) + b*x*y + c*x  (small-angle, right-camera coordinates)
+        if yaw is not None:  # yaw known (calibrated): fit pitch and roll only
+            A = np.column_stack([-(1 + yr ** 2), xr])
+            sol, *_ = np.linalg.lstsq(A, yl - yr - yaw * xr * yr, rcond=None)
+            return np.array([sol[0], yaw, sol[1]])
         A = np.column_stack([-(1 + yr ** 2), xr * yr, xr])
         sol, *_ = np.linalg.lstsq(A, yl - yr, rcond=None)
         return sol
@@ -71,7 +78,11 @@ class FeatureRectifier:
         r = np.column_stack([nr, np.ones(len(nr))]) @ R.T
         return nl[:, 1] - r[:, 1] / r[:, 2], r[:, 0] / r[:, 2]
 
-    def estimate(self, img_l: np.ndarray, img_r: np.ndarray) -> RectifyResult:
+    def estimate(self, img_l: np.ndarray, img_r: np.ndarray, yaw_deg: float | None = None) -> RectifyResult:
+        """yaw_deg: right-vs-left yaw if known independently (e.g. 0 after mutual-sighting
+        calibration). It's held fixed instead of being fitted, since vertical residuals
+        barely constrain it."""
+        yaw = None if yaw_deg is None else float(np.radians(yaw_deg))
         gl = cv2.cvtColor((img_l * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
         gr = cv2.cvtColor((img_r * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
         kl, dl = self.orb.detectAndCompute(gl, None)
@@ -89,21 +100,28 @@ class FeatureRectifier:
         best, best_in = None, None
         for _ in range(200):
             s = self.rng.choice(len(m), 3, replace=False)
-            ang = self._solve_lin(nl[s, 0], nl[s, 1], nr[s, 0], nr[s, 1])
+            ang = self._solve_lin(nl[s, 0], nl[s, 1], nr[s, 0], nr[s, 1], yaw)
+            if np.abs(ang).max() > self.max_angle:
+                continue
             res, xr = self._vert_resid(ang, nl, nr)
             inl = (np.abs(res) < tol) & (nl[:, 0] - xr > -0.02)  # disallow strongly divergent matches
             if best_in is None or inl.sum() > best_in.sum():
                 best, best_in = ang, inl
+        if best is None:
+            return fail
         ang = best
         for _ in range(3):  # refine on inliers, then re-select
-            ang = ang + self._solve_lin(*nl[best_in].T, *self._apply(ang, nr[best_in]).T)
+            d = self._solve_lin(*nl[best_in].T, *self._apply(ang, nr[best_in]).T, None if yaw is None else 0.0)
+            ang = ang + d
             res, xr = self._vert_resid(ang, nl, nr)
             best_in = (np.abs(res) < tol) & (nl[:, 0] - xr > -0.02)
         n_in = int(best_in.sum())
         resid_px = float(np.median(np.abs(res[best_in])) * self.K[0, 0]) if n_in else np.inf
-        ok = n_in >= self.min_inliers and resid_px <= self.max_resid_px
+        ok = n_in >= self.min_inliers and resid_px <= self.max_resid_px and np.abs(ang).max() <= self.max_angle
         if ok and self.prev is not None:
             ang = self.smoothing * self.prev + (1 - self.smoothing) * ang
+            if yaw is not None:
+                ang[1] = yaw
         if ok:
             self.prev = ang
         elif self.prev is not None:
@@ -132,14 +150,14 @@ class Convergence:
     H: np.ndarray          # final homography for the right image (rectification + yaw correction)
     shift_px: float        # residual uniform shift; displayed disparity = d - shift
     yaw_corr_deg: float
-    method: str            # "dem", "percentile" or "none"
+    method: str            # "calibrated", "dem", "percentile" or "none"
     n_used: int = 0
 
 
 def auto_convergence(rect: RectifyResult, K: np.ndarray, R_left_est: np.ndarray, pos_left_est: np.ndarray,
                      baseline_m: float, depth_fn=None, inf_margin_px: float = 1.0,
                      feat_margin_px: float = 0.5, pct: float = 3.0, baseline_rel_err: float = 0.04,
-                     min_used: int = 15) -> Convergence:
+                     min_used: int = 15, known_rel_yaw_deg: float | None = None) -> Convergence:
     """Fix the horizontal alignment so optical infinity lands just in front of zero
     disparity, so the eyes never diverge.
 
@@ -150,11 +168,19 @@ def auto_convergence(rect: RectifyResult, K: np.ndarray, R_left_est: np.ndarray,
     barely depends on baseline (GPS) error. The correction is applied as a true yaw
     rotation, not a pixel shift, so it's exact across the whole field of view. Finally the
     shift is clamped so that no matched feature is pushed into divergence.
+
+    known_rel_yaw_deg: yaw of the right camera relative to the left, about the camera's
+    y axis, when it's known independently (mutual-sighting calibration; 0 once the gimbals
+    have been corrected). The rectifier's own yaw estimate is weak (it fits vertical
+    residuals only), so it's replaced by the known value and no terrain data is needed.
     """
     if rect.inliers < 10:
         return Convergence(rect.H, 0.0, 0.0, "none")
     method, n_used, yaw = "percentile", 0, 0.0
-    if depth_fn is not None:
+    if known_rel_yaw_deg is not None:
+        yaw = float(np.radians(known_rel_yaw_deg - rect.angles_deg[1]))
+        method, n_used = "calibrated", rect.inliers
+    elif depth_fn is not None:
         d = rect.pts_l[:, 0] - rect.pts_r_rect[:, 0]
         rays = pixel_rays(K, R_left_est, rect.pts_l[:, 0], rect.pts_l[:, 1])
         t = depth_fn(np.asarray(pos_left_est, float), rays)
@@ -175,8 +201,19 @@ def auto_convergence(rect: RectifyResult, K: np.ndarray, R_left_est: np.ndarray,
         pr = cv2.perspectiveTransform(pr[None], K @ small_rotation(0.0, yaw, 0.0) @ np.linalg.inv(K))[0]
     d = rect.pts_l[:, 0] - pr[:, 0]
     cap = float(np.percentile(d, pct) - feat_margin_px)
-    shift = min(-inf_margin_px, cap) if method == "dem" else cap
+    shift = min(-inf_margin_px, cap) if method in ("dem", "calibrated") else cap
     return Convergence(H, shift, float(np.degrees(yaw)), method, n_used)
+
+
+CALIB_MARGIN_DEG = 0.25
+
+
+def calib_margin_px(K: np.ndarray, margin_deg: float = CALIB_MARGIN_DEG) -> float:
+    """Infinity margin for calibrated convergence. Calibration fixes the *static* yaw
+    between the cameras, but not frame-to-frame gimbal jitter or heading drift since the
+    last calibration (together about 0.1 deg, 1 sigma, between the two cameras), so
+    infinity is placed this far in front of zero disparity."""
+    return float(K[0, 0] * np.tan(np.radians(margin_deg)))
 
 
 def make_dem_depth_fn(terrain, blur_cells: float = 2.0, noise_m: float = 5.0, seed: int = 11):

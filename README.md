@@ -12,12 +12,13 @@ stereo pipeline, and comfort metrics scored against ground truth.
 
 | Module | What it does |
 |---|---|
-| `hyperstereo/controller.py` | Virtual-vehicle formation controller and the STEREO / FADING_OUT / TRANSIT / SETTLING / FADING_IN state machine, plus assembly, recovery and HOLD failsafe |
+| `hyperstereo/controller.py` | Virtual-vehicle formation controller and the STEREO / FADING_OUT / TRANSIT / CALIBRATING / SETTLING / FADING_IN state machine, plus assembly, recovery and HOLD failsafe |
+| `hyperstereo/calibration.py` | Yaw calibration by mutual strobe sighting: measurement model and error budget |
 | `hyperstereo/geometry.py` | Frames (NEU, compass headings) and formation slot math |
-| `hyperstereo/sim.py` | Multirotor + gimbal sim: wind and gusts, GPS drift, compass bias, gimbal bias, lag and jitter |
+| `hyperstereo/sim.py` | Multirotor + gimbal sim: wind and gusts, GPS drift, compass bias and drift, gimbal bias, lag, jitter and pan error, strobe sightings |
 | `hyperstereo/sitl.py` | Same interface, driving two ArduPilot SITL instances over MAVLink |
 | `hyperstereo/terrain.py` | Procedural 16 km landscape and CPU raymarcher (images + true depth) |
-| `hyperstereo/stereo.py` | Feature rectifier, DEM-based convergence, ground mask, SBS composition, ground-truth comfort metrics |
+| `hyperstereo/stereo.py` | Feature rectifier, convergence (calibrated, DEM or image-only), ground mask, SBS composition, ground-truth comfort metrics |
 | `hyperstereo/runner.py` | Runs a scenario: flight, telemetry, optional SBS video, scoring |
 | `hyperstereo/sweep.py` | Comfort sweep across baseline / lens / altitude: SBS stills, ladder video, metrics table |
 | `hyperstereo/live.py` + `viewer/` | Real-time viewer: sim/SITL + controller at 50 Hz, streamed to a three.js page that renders both eyes on the GPU and reads the joystick |
@@ -37,13 +38,13 @@ python -m pytest -q
 Flight only (a few seconds):
 
 ```bash
-python -m hyperstereo.runner scenarios/tour.json
+python -m hyperstereo.runner scenarios/tour.json --rtk
 ```
 
 Flight plus rendered SBS video and stereo scoring (CPU-heavy):
 
 ```bash
-python -m hyperstereo.runner scenarios/tour.json --render --fps 2
+python -m hyperstereo.runner scenarios/tour.json --rtk --render --fps 2
 ```
 
 Comfort sweep material for the headset:
@@ -52,7 +53,9 @@ Comfort sweep material for the headset:
 python -m hyperstereo.sweep --baselines 25,50,75,100,150 --hfovs 45,60
 ```
 
-Options: `--rtk` (2 cm GPS), `--wind 10`, `--seed N`, `--width/--height/--hfov`.
+Options: `--rtk` (2 cm GPS; needed for yaw calibration), `--wind 10`, `--seed N`,
+`--width/--height/--hfov`, `--yaw-ref calib|dem|none` (how convergence learns the yaw between
+the cameras; default `calib`, which needs no terrain data), `--no-calib`.
 
 Outputs go to `out/<scenario>/`: `telemetry.csv` (50 Hz), `events.log` (mode changes),
 `frames.csv` (per-frame stereo metrics), `summary.json` and `sbs.mp4`.
@@ -148,10 +151,14 @@ larger becomes a fade-out / transit / settle maneuver.
 2. **Yaw mismatch is the dangerous error, not vertical misalignment.** Compass and
    gimbal yaw bias (~1–2°) add a constant horizontal disparity, which can push the sky
    *beyond infinity* (the eyes diverge). Image features alone can't separate it from
-   parallax, because the far mountains aren't at infinity. **Fix:** predict feature
-   distances from a public terrain elevation model (DEM) and the GPS pose, estimate the
-   yaw error from the difference, and apply it as a rotation. In random trials divergence
-   dropped from as much as 0.6° to at most 0.03°.
+   parallax, because the far mountains aren't at infinity. **Fix (current): mutual-sighting
+   calibration**, with no terrain data. After each maneuver each camera pans 90° to sight the
+   other drone's strobe, and the RTK bearing between the drones gives each camera's yaw error,
+   which the gimbal then cancels. In the tour that's 0 divergent frames, worst 0.03°, for at
+   most about 1 s extra per maneuver. Heading drift between calibrations is now the limit at
+   200 m. See [`docs/yaw-calibration.md`](docs/yaw-calibration.md). The earlier fix,
+   predicting feature distances from a terrain elevation model (DEM), is still available
+   (`--yaw-ref dem`).
 3. **Vertical alignment is easy.** Feature-based rotation rectification takes raw
    vertical disparity from 0.4–2° down to 0.02–0.06° (95th percentile).
 4. **The ground is the real limit on the usable frame.** At 100 m altitude with the
@@ -182,6 +189,8 @@ See [`docs/eval-baseline-500m.md`](docs/eval-baseline-500m.md) for what changes 
 - [x] Rotate / settle / lock state machine with fades, HOLD failsafe and resume
 - [x] Assembly and recovery with altitude-separated crossing
 - [x] Stereo pipeline: rectification, divergence-safe convergence, ground mask
+- [x] Yaw reference without terrain data: mutual-sighting calibration (sim only; not yet
+      run against SITL)
 - [x] Ground-truth comfort scoring, SBS video output, comfort sweep
 - [ ] **Headset trials**: watch `out/sweep/ladder.mp4` and the scenario videos in an
       SBS-capable headset and fill in `comfort_rating` in `out/sweep/results.csv`, then

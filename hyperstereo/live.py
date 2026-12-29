@@ -74,6 +74,7 @@ class LiveSession:
         self.ctrl = FormationController(self.cfg.controller, *self.backend.launch_positions,
                                         heading_deg=self.heading, baseline_m=self.baseline)
         self.rect_err = np.zeros(3)  # residual rectification error, deg (pitch, yaw, roll)
+        self._view_R = None          # last forward-looking camera rotations (held during calibration)
         self.flags.update(rectify=True, mask=True)  # don't let a comparison toggle leak into a new flight
         self.t = 0.0
         self.events.clear()
@@ -148,6 +149,12 @@ class LiveSession:
         cfg = self.cfg
         cams = self.backend.camera_poses()
         Rs = [cam_rotation(c.yaw_deg, c.pitch_deg, c.roll_deg) for c in cams]
+        # During yaw calibration the gimbals pan 90 deg to sight each other's strobe. Like a
+        # real ground station, hold the last forward view instead of swinging the 2D feed.
+        if out.mode == Mode.CALIBRATING and self._view_R is not None:
+            Rs = list(self._view_R)
+        else:
+            self._view_R = Rs
         # Residual rectification error: slow random walk of a few hundredths of a degree.
         self.rect_err = 0.995 * self.rect_err + self.rng.normal(0, 0.003, 3)
         R_right_rect = Rs[0] @ small_rotation(*np.radians(self.rect_err))
@@ -263,6 +270,11 @@ def main(argv=None):
         cfg.sim.wind_mean = (0.0, a.wind, 0.0)
     if a.rtk:
         cfg.sim.gps_sigma_m = 0.02
+    else:
+        # Mutual-sighting yaw calibration needs RTK; with ~1 m GPS (sim or SITL's
+        # SIM_GPS_NOISE) it would mis-point the gimbals by up to ~2 deg.
+        cfg.controller.calibrate = False
+        print("note: yaw calibration off without --rtk")
     print("generating terrain...")
     T = Terrain.generate()
     session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T)

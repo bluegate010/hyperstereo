@@ -1,6 +1,6 @@
 # Handoff: hyperstereo FPV
 
-*Status as of commit `7bb2225` on branch `phase0-sim`, December 2026.*
+*Status as of branch `phase0-sim`, December 2026. Last updated after the yaw-calibration prototype (R1).*
 
 ## 1. What this project is
 
@@ -40,20 +40,22 @@ The project plan has six phases:
 
 | Path | Purpose |
 |---|---|
-| `hyperstereo/controller.py` | Formation controller and state machine: IDLE → ASSEMBLING → SETTLING → FADING_IN → STEREO ⇄ FADING_OUT → TRANSIT, plus RECOVERING → LANDED and the HOLD failsafe. Pure logic, no I/O. |
+| `hyperstereo/controller.py` | Formation controller and state machine: IDLE → ASSEMBLING → CALIBRATING → SETTLING → FADING_IN → STEREO ⇄ FADING_OUT → TRANSIT → CALIBRATING, plus RECOVERING → LANDED and the HOLD failsafe. Pure logic, no I/O. |
 | `hyperstereo/geometry.py` | Frames (NEU metres, compass headings) and formation slot math |
 | `hyperstereo/config.py` | Every tunable value: controller, comfort model, camera, simulator |
-| `hyperstereo/sim.py` | Built-in multirotor and gimbal sim: wind, gusts, GPS drift, compass bias, gimbal bias, lag and jitter |
+| `hyperstereo/calibration.py` | Yaw calibration by mutual strobe sighting: measurement model and error budget |
+| `hyperstereo/sim.py` | Built-in multirotor and gimbal sim: wind, gusts, GPS drift, compass bias and drift, gimbal bias, lag, jitter and pan error, strobe sightings |
 | `hyperstereo/sitl.py` | The same backend interface, driving two ArduCopter SITL instances |
 | `hyperstereo/terrain.py` | Procedural landscape and CPU raymarcher (images plus true depth) |
 | `hyperstereo/stereo.py` | Feature rectifier, convergence, ground mask, side-by-side composition, ground-truth comfort metrics |
 | `hyperstereo/runner.py` | Runs a scripted scenario, with optional rendered 3D video and scoring |
 | `hyperstereo/sweep.py` | Comfort sweeps across baseline, lens and altitude |
 | `hyperstereo/live.py` + `hyperstereo/viewer/` | Real-time viewer: Python server plus a three.js browser page (gamepad or keyboard) |
-| `scenarios/*.json` | `tour`, `fault`, `sitl_short`, `b500` |
+| `scenarios/*.json` | `tour`, `fault`, `sitl_short`, `b500`, `b200`, `hover200` |
 | `scripts/start_sitl.sh` | Starts two SITL instances (TCP 5760 for left, 5770 for right) |
-| `tests/` | 21 tests: controller, stereo pipeline, live server |
+| `tests/` | 25 tests: controller, calibration, stereo pipeline, live server |
 | `docs/eval-baseline-500m.md` | Long-baseline evaluation |
+| `docs/yaw-calibration.md` | Yaw calibration without terrain data: design and results |
 
 How to run everything is in `README.md`.
 
@@ -73,8 +75,10 @@ How to run everything is in `README.md`.
 ### Key findings (details in README "Phase 0 findings")
 
 1. **Yaw mismatch is the dangerous error.** Compass and gimbal yaw bias (1–2°) can make
-   the eyes diverge. The current fix predicts feature distances from a terrain elevation
-   model (DEM) and corrects yaw as a rotation.
+   the eyes diverge. The current fix needs no terrain data: after every maneuver the
+   cameras sight each other's strobes, and the RTK bearing between the drones calibrates
+   each camera's yaw (`docs/yaw-calibration.md`). The earlier DEM method is still
+   available (`--yaw-ref dem`).
 2. **Vertical alignment is easy.** Feature-based rectification takes vertical error
    below 0.06°.
 3. **Near ground limits the usable frame.** Anything nearer than about 12–16 × B must be
@@ -88,7 +92,9 @@ How to run everything is in `README.md`.
 
 | Gap | Impact | Fix (see roadmap) |
 |---|---|---|
-| **Needs terrain data for the flying site.** Yaw correction uses a DEM (`auto_convergence(depth_fn=...)`) | You can't fly somewhere new without loading elevation data first; without it divergence reached 0.3–0.6° in tests | R1 |
+| **Heading drift between yaw calibrations** (the terrain-data dependency is gone, R1 done in sim) | At 200 m with ~1 min stereo segments, up to 0.18° divergence in a few frames; real drift rate unknown (model is a guess) | R1b, Phase 2 measurement |
+| Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
+| Calibration not yet run against ArduPilot SITL | The SITL backend produces strobe sightings but is untested | Run `--sitl --rtk` |
 | Ground mask assumes flat ground at height above launch | Hills above the horizon go unmasked; wrong if the site is higher or lower than launch | R2, R3 |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
@@ -111,18 +117,17 @@ How to run everything is in `README.md`.
   - Is the ground mask acceptable, or should the stereo be letterboxed?
   - What camera pitch is preferred?
   - Is a fixed 2D source during maneuvers OK?
-- **R1. Remove the terrain-data dependency: the drones sight each other.** With RTK on
-  both drones, the vector between them is known to about 0.01°. During TRANSIT (already
-  in 2D), each gimbal turns 90° to sight the other drone's LED strobe, measures its
-  bearing, then turns back. That calibrates each camera's yaw and pitch with no terrain
-  data and no compass. Prototype in sim:
-  1. Add a CALIBRATING state between TRANSIT and SETTLING.
-  2. Simulate beacon-bearing noise (about 0.02°) and gimbal encoder error (about 0.05°).
-  3. Drive convergence from the calibrated yaw.
-  4. Re-run the tour and the 50–200 m sweeps with `depth_fn=None`.
+- **R1. Remove the terrain-data dependency: the drones sight each other. Done in sim.**
+  A CALIBRATING state after every maneuver pans each gimbal to sight the other drone's
+  strobe and cancels each camera's yaw error. It costs at most about 1 s per maneuver.
+  - Tour: 0 divergent frames, worst 0.03°, the same as the DEM method.
+  - 200 m: up to 0.18° in a few frames, from heading drift late in a long segment.
 
-  Target: divergence < 0.05° at every baseline. Backup: dual-antenna GNSS heading
-  (ArduPilot "GPS for yaw").
+  Details: `docs/yaw-calibration.md`. Backup: dual-antenna GNSS heading (ArduPilot "GPS for yaw").
+- **R1b. Drift tracker from the stereo pair.** Right after calibration the disparity gives
+  true depth, so slow changes in distant features' disparity measure heading drift and
+  can be corrected continuously. This avoids periodic recalibration, which costs 7–15%
+  of stereo time (`calib_interval_s`). Also run calibration against SITL (`--sitl --rtk`).
 - **R2. Mask from the stereo pair's own depth.** Once yaw is known (R1), measure
   disparity directly from the rectified pair (dense stereo matching on a companion
   computer, e.g. a Jetson) and mask where it exceeds the limit. This replaces the
@@ -151,6 +156,9 @@ How to run everything is in `README.md`.
   the rectifier.
 - **Phase 2:** one drone with a 3-axis gimbal, a global-shutter camera, a digital video link and
   onboard raw recording. Validate `GimbalModel` assumptions (bias, lag, jitter).
+  **Measure what yaw calibration depends on**: sight a strobe on a surveyed ground
+  point repeatedly at 0° and 90° pan over about 10 minutes, to get pan repeatability and
+  heading drift.
 - **Phase 3:** two drones with RTK and strobes, flying `controller.py` through the
   `sitl.py` MAVLink path pointed at real vehicles. Test failsafes and wind.
 

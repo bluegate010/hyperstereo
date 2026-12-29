@@ -6,13 +6,18 @@ setpoints and decides whether the headset should show stereo or a 2D feed.
 
 Mode flow:
 
-    IDLE --start--> ASSEMBLING --> SETTLING --> FADING_IN --> STEREO
-    STEREO --rotate / large baseline change--> FADING_OUT --> TRANSIT --> SETTLING ...
+    IDLE --start--> ASSEMBLING --> CALIBRATING --> SETTLING --> FADING_IN --> STEREO
+    STEREO --rotate / large baseline change--> FADING_OUT --> TRANSIT --> CALIBRATING ...
     STEREO --recover--> FADING_OUT --> RECOVERING --> LANDED
     any airborne mode --safety--> HOLD --resume--> ASSEMBLING (from current positions)
 
 Rotation is flown as an arc around the formation center so the two drones stay on
 opposite sides of it and their separation never drops below the baseline.
+
+CALIBRATING (view already 2D) pans each gimbal to sight the other drone's strobe. The
+RTK bearing between the drones minus the bearing seen in the image is each camera's yaw
+error, which is then subtracted from its gimbal yaw command. That keeps the two cameras
+parallel to within about 0.05 deg with no terrain data (see calibration.py).
 """
 from __future__ import annotations
 
@@ -36,9 +41,10 @@ class Mode(str, Enum):
     RECOVERING = "RECOVERING"
     LANDED = "LANDED"
     HOLD = "HOLD"
+    CALIBRATING = "CALIBRATING"
 
 
-FORMATION_MODES = {Mode.SETTLING, Mode.FADING_IN, Mode.STEREO, Mode.FADING_OUT, Mode.TRANSIT}
+FORMATION_MODES = {Mode.CALIBRATING, Mode.SETTLING, Mode.FADING_IN, Mode.STEREO, Mode.FADING_OUT, Mode.TRANSIT}
 AIRBORNE_MODES = FORMATION_MODES | {Mode.ASSEMBLING, Mode.RECOVERING, Mode.HOLD}
 
 
@@ -50,6 +56,8 @@ class VehicleState:
     cam_pitch_deg: float = 0.0
     cam_roll_deg: float = 0.0
     healthy: bool = True            # link, nav fix, battery all OK
+    strobe_bearing_deg: float | None = None  # world bearing of the other drone's strobe as this
+                                             # camera sees it (using its estimated attitude)
 
 
 @dataclass
@@ -83,6 +91,13 @@ class Output:
     formation: Formation | None
     land_now: bool = False
     events: list[str] = field(default_factory=list)
+    yaw_corr_deg: tuple[float, float] = (0.0, 0.0)  # calibrated camera yaw errors (L, R)
+    yaw_calibrated: bool = False
+
+
+def _bearing(frm: np.ndarray, to: np.ndarray) -> float:
+    d = np.asarray(to, float) - np.asarray(frm, float)
+    return float(np.degrees(np.arctan2(d[1], d[0])) % 360.0)
 
 
 class FormationController:
@@ -110,6 +125,14 @@ class FormationController:
         self.settle_timer = 0.0
         self.t = 0.0
         self._events: list[str] = []
+        # Yaw calibration
+        self.yaw_corr = np.zeros(2)
+        self.yaw_calibrated = False
+        self.cal_phase = "point"
+        self.cal_elapsed = 0.0
+        self.cal_dwell = 0.0
+        self.cal_samples: tuple[list[float], list[float]] = ([], [])
+        self.last_cal_t = 0.0
 
     # ------------------------------------------------------------------ helpers
     def _set_mode(self, m: Mode, why: str = "") -> None:
@@ -117,6 +140,45 @@ class FormationController:
             self._events.append(f"{self.t:7.2f}s {self.mode.value} -> {m.value}" + (f" ({why})" if why else ""))
             self.mode = m
             self.settle_timer = 0.0
+
+    def _arrived(self, why: str) -> None:
+        """Formation slots reached after assembly or a maneuver: calibrate, then settle."""
+        if self.cfg.calibrate:
+            self.cal_phase, self.cal_elapsed, self.cal_dwell = "point", 0.0, 0.0
+            self.cal_samples = ([], [])
+            self._set_mode(Mode.CALIBRATING, why)
+        else:
+            self._set_mode(Mode.SETTLING, why)
+
+    def _sighting_yaws(self) -> tuple[float, float]:
+        h, p = self.formation.heading_deg, self.cfg.calib_pan_deg
+        return (h + p) % 360.0, (h - p) % 360.0   # left looks right, right looks left
+
+    def _calibrate_step(self, dt: float, states) -> None:
+        cfg = self.cfg
+        self.cal_elapsed += dt
+        if self.cal_phase == "point":
+            if all(abs(wrap_deg(st.cam_yaw_deg - y)) <= cfg.calib_point_tol_deg
+                   for st, y in zip(states, self._sighting_yaws())):
+                self.cal_phase = "measure"
+        elif self.cal_phase == "measure":
+            self.cal_dwell += dt
+            for i, st in enumerate(states):
+                if st.strobe_bearing_deg is not None:
+                    # error = true bearing (RTK) - bearing computed with the estimated attitude
+                    expected = _bearing(st.pos, states[1 - i].pos)
+                    self.cal_samples[i].append(wrap_deg(expected - st.strobe_bearing_deg))
+            n = [len(x) for x in self.cal_samples]
+            if self.cal_dwell >= cfg.calib_dwell_s and min(n) >= cfg.calib_min_samples:
+                self.yaw_corr = np.array([float(np.median(x)) for x in self.cal_samples])
+                self.yaw_calibrated = True
+                self.last_cal_t = self.t
+                self._set_mode(Mode.SETTLING, f"yaw calibrated: L {self.yaw_corr[0]:+.2f}, "
+                                              f"R {self.yaw_corr[1]:+.2f} deg ({n[0]}/{n[1]} sightings)")
+                return
+        if self.cal_elapsed > cfg.calib_timeout_s:
+            keep = "keeping previous" if self.yaw_calibrated else "uncalibrated"
+            self._set_mode(Mode.SETTLING, f"yaw calibration timed out, {keep}")
 
     def _plan_spread(self, from_l: np.ndarray, from_r: np.ndarray) -> None:
         """Waypoints that move both drones into formation slots without crossing at equal altitude."""
@@ -164,10 +226,11 @@ class FormationController:
         a, b = states
         # Cameras must look perpendicular to the baseline, or the epipolar lines tilt and
         # rotation-only rectification can't remove the vertical disparity.
-        for st in states:
-            if abs(wrap_deg(st.cam_yaw_deg - self.formation.heading_deg)) > cfg.settle_att_tol_deg:
+        yaw = [st.cam_yaw_deg + c for st, c in zip(states, self.yaw_corr)]  # calibrated estimates
+        for y in yaw:
+            if abs(wrap_deg(y - self.formation.heading_deg)) > cfg.settle_att_tol_deg:
                 return False
-        att = max(abs(wrap_deg(a.cam_yaw_deg - b.cam_yaw_deg)),
+        att = max(abs(wrap_deg(yaw[0] - yaw[1])),
                   abs(a.cam_pitch_deg - b.cam_pitch_deg),
                   abs(a.cam_roll_deg - b.cam_roll_deg))
         return att <= cfg.settle_att_tol_deg and stereo_ok
@@ -225,7 +288,7 @@ class FormationController:
                 if self.mode in (Mode.STEREO, Mode.FADING_IN):
                     self.after_fade_out = Mode.TRANSIT
                     self._set_mode(Mode.FADING_OUT, "maneuver requested")
-                elif self.mode == Mode.SETTLING:
+                elif self.mode in (Mode.SETTLING, Mode.CALIBRATING):
                     self._set_mode(Mode.TRANSIT, "maneuver requested")
 
         # ---- virtual-vehicle translation
@@ -252,7 +315,10 @@ class FormationController:
             if self.alpha == 0.0:
                 if self.after_fade_out == Mode.RECOVERING:
                     self._plan_recovery()
-                self._set_mode(self.after_fade_out)
+                if self.after_fade_out == Mode.CALIBRATING:
+                    self._arrived("periodic yaw recalibration")
+                else:
+                    self._set_mode(self.after_fade_out)
         elif self.mode == Mode.TRANSIT:
             half = max(f.baseline_m / 2.0, 1.0)
             omega = min(np.degrees(cfg.transit_speed_mps / half), cfg.max_yaw_rate_dps)
@@ -260,7 +326,9 @@ class FormationController:
             b = step_toward(f.baseline_m, self.baseline_target, cfg.baseline_rate_mps * dt)
             f = f.moved(heading_deg=h, baseline_m=b)
             if self.rotate_remaining == 0.0 and b == self.baseline_target:
-                self._set_mode(Mode.SETTLING, "maneuver complete")
+                self._arrived("maneuver complete")
+        elif self.mode == Mode.CALIBRATING:
+            self._calibrate_step(dt, states)
         elif self.mode == Mode.SETTLING:
             if self._settled(states, stereo_ok):
                 self.settle_timer += dt
@@ -275,6 +343,10 @@ class FormationController:
                 self.alpha = min(1.0, self.alpha + dt / cfg.fade_s)
                 if self.alpha == 1.0:
                     self._set_mode(Mode.STEREO)
+        if (self.mode == Mode.STEREO and cfg.calibrate and cfg.calib_interval_s > 0
+                and self.t - self.last_cal_t > cfg.calib_interval_s):
+            self.after_fade_out = Mode.CALIBRATING
+            self._set_mode(Mode.FADING_OUT, "yaw calibration due")
         if self.mode == Mode.STEREO and not stereo_ok:
             self.after_fade_out = Mode.TRANSIT  # zero-length transit -> straight back to settling
             self._set_mode(Mode.FADING_OUT, "stereo lock lost")
@@ -289,14 +361,15 @@ class FormationController:
                 self.waypoints.pop(0)
                 if not self.waypoints:
                     if self.mode == Mode.ASSEMBLING:
-                        self._set_mode(Mode.SETTLING, "assembled")
+                        self._arrived("assembled")
                     else:
                         land_now = True
                         self._set_mode(Mode.LANDED, "over launch point, handing to LAND")
 
         return Output(*self._setpoints(states), mode=self.mode, stereo_alpha=self.alpha,
                       mono_source=self.mono_source, formation=self.formation, land_now=land_now,
-                      events=self._drain_events())
+                      events=self._drain_events(), yaw_corr_deg=tuple(float(c) for c in self.yaw_corr),
+                      yaw_calibrated=self.yaw_calibrated)
 
     def _setpoints(self, states) -> tuple[Setpoint, Setpoint]:
         f = self.formation
@@ -314,8 +387,13 @@ class FormationController:
         else:
             pl, pr = f.slots()
         # Vehicles yaw with the formation; gimbals lead to the final heading during transit.
-        return (Setpoint(np.asarray(pl, float), f.heading_deg, final_heading, pitch),
-                Setpoint(np.asarray(pr, float), f.heading_deg, final_heading, pitch))
+        # Gimbal yaw commands subtract each camera's calibrated yaw error, so the cameras
+        # physically point where intended.
+        gy = [(final_heading - c) % 360.0 for c in self.yaw_corr]
+        if self.mode == Mode.CALIBRATING and self.cal_phase in ("point", "measure"):
+            gy, pitch = list(self._sighting_yaws()), 0.0
+        return (Setpoint(np.asarray(pl, float), f.heading_deg, gy[0], pitch),
+                Setpoint(np.asarray(pr, float), f.heading_deg, gy[1], pitch))
 
     def _drain_events(self) -> list[str]:
         e, self._events = self._events, []

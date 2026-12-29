@@ -1,0 +1,10 @@
+{
+  "name": "hover200",
+  "heading_deg": 0,
+  "baseline_m": 200,
+  "duration_s": 480,
+  "events": [
+    {"t": 1,   "cmd": {"start": true}},
+    {"t": 420, "cmd": {"recover": true}}
+  ]
+}

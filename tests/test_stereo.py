@@ -4,7 +4,7 @@ import pytest
 from hyperstereo.camera import cam_rotation, intrinsics, pixel_rays, project
 from hyperstereo.config import ComfortConfig
 from hyperstereo.geometry import right_vec
-from hyperstereo.stereo import (FeatureRectifier, auto_convergence, comfort_metrics, ground_mask,
+from hyperstereo.stereo import (FeatureRectifier, auto_convergence, calib_margin_px, comfort_metrics, ground_mask,
                                 make_dem_depth_fn)
 from hyperstereo.terrain import Terrain
 
@@ -61,3 +61,25 @@ def test_pipeline_removes_vertical_disparity_and_prevents_divergence(terrain, B,
 def test_rectifier_reports_no_lock_on_featureless_view(terrain):
     flat = np.full((H, W, 3), 0.5, np.float32)
     assert not FeatureRectifier(K).estimate(flat, flat).ok
+
+
+@pytest.mark.parametrize("B,resid_yaw,dpitch,droll", [(50, 0.04, 0.4, -0.5), (200, -0.05, -0.3, 0.4)])
+def test_calibrated_convergence_needs_no_terrain_data(terrain, B, resid_yaw, dpitch, droll):
+    """After mutual-sighting calibration the cameras are parallel to a few hundredths of a
+    degree, so convergence can trust that instead of predicting depth from a DEM."""
+    c = ComfortConfig()
+    yaw = 30.0
+    ctr = np.array([0.0, 0.0, 100.0])
+    pl, pr = ctr - right_vec(yaw) * B / 2, ctr + right_vec(yaw) * B / 2
+    Rl, Rr = cam_rotation(yaw, -3, 0.1), cam_rotation(yaw + resid_yaw, -3 + dpitch, droll)
+    il, rl = terrain.render(pl, Rl, K, W, H)
+    ir, rr = terrain.render(pr, Rr, K, W, H)
+    res = FeatureRectifier(K).estimate(il, ir, yaw_deg=0.0)
+    assert res.ok and res.angles_deg[1] == 0.0
+    conv = auto_convergence(res, K, cam_rotation(yaw, -3, 0), pl, B, depth_fn=None, known_rel_yaw_deg=0.0,
+                            inf_margin_px=calib_margin_px(K))
+    assert conv.method == "calibrated"
+    m = ground_mask(K, W, H, yaw, -3, 0, 100, B, c)
+    cm = comfort_metrics(K, W, H, ((pl, Rl), (pr, Rr)), (rl, rr), conv.H, conv.shift_px, m, c)
+    assert cm.vert_p95_deg < 0.1
+    assert cm.max_divergence_deg < 0.02

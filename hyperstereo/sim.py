@@ -2,7 +2,8 @@
 
 It's no substitute for ArduPilot SITL, but it models the effects that matter for
 stereo: wind and gusts that tilt each airframe differently, GPS drift, per-vehicle
-compass bias, and gimbal bias, lag and jitter. Each vehicle exposes:
+compass bias and drift, gimbal bias, lag, jitter and pan-angle error, and strobe
+sightings for yaw calibration. Each vehicle exposes:
   * an *estimated* state (what the autopilot believes) for the controller, and
   * a *true* camera pose for rendering and stereo-error analysis.
 """
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .calibration import body_to_world, measure_strobe_bearing, strobe_offset
 from .config import SimConfig
 from .controller import Setpoint, VehicleState
 from .geometry import forward_vec, right_vec, wrap_deg
@@ -36,24 +38,44 @@ class GimbalModel:
     """3-axis gimbal holding an absolute camera attitude, with lag, bias, jitter and
     residual coupling to airframe motion. Yaw is referenced to the vehicle compass."""
 
-    def __init__(self, cfg: SimConfig, rng: np.random.Generator, compass_bias_deg: float):
+    def __init__(self, cfg: SimConfig, rng: np.random.Generator, compass_bias_deg: float,
+                 cal_rng: np.random.Generator | None = None):
         self.cfg, self.rng = cfg, rng
         self.compass_bias = compass_bias_deg
         self.bias = rng.normal(0.0, cfg.gimbal_bias_sigma_deg, 3)  # yaw, pitch, roll
         self.est = np.zeros(3)
         self.resid = np.zeros(3)
+        # Calibration-related errors draw from a separate stream so they don't perturb the
+        # rest of the simulation (same seed -> same flight with or without them).
+        self.cal_rng = cal_rng if cal_rng is not None else np.random.default_rng(cfg.seed + 7919)
+        # Pan-angle-dependent yaw error: e(pan) = a*sin(pan) + b*(1 - cos(pan)), zero at pan 0
+        # (that part is in `bias`). std of e(+-90) - e(0) is gimbal_encoder_sigma_deg.
+        self.enc = self.cal_rng.normal(0.0, cfg.gimbal_encoder_sigma_deg / np.sqrt(2.0), 2)
+        self.drift = self.cal_rng.normal(0.0, cfg.compass_drift_sigma_deg)
+        self.body_yaw = 0.0
 
-    def step(self, dt: float, yaw_cmd: float, pitch_cmd: float, body_rate: np.ndarray) -> None:
+    def step(self, dt: float, yaw_cmd: float, pitch_cmd: float, body_rate: np.ndarray,
+             body_yaw: float | None = None) -> None:
         a = 1.0 - np.exp(-dt / self.cfg.gimbal_tau_s)
         diff = np.array([yaw_cmd, pitch_cmd, 0.0]) - self.est
         diff[0] = wrap_deg(diff[0])
         self.est = self.est + a * diff
         self.est[0] %= 360.0
         self.resid = self.cfg.gimbal_rate_coupling * body_rate + self.rng.normal(0.0, self.cfg.gimbal_jitter_deg, 3)
+        if body_yaw is not None:
+            self.body_yaw = body_yaw
+        if self.cfg.compass_drift_sigma_deg > 0:
+            self.drift = float(_ou_step(np.array([self.drift]), self.cfg.compass_drift_tau_s,
+                                        self.cfg.compass_drift_sigma_deg, dt, self.cal_rng)[0])
+
+    def encoder_error(self) -> float:
+        pan = np.radians(wrap_deg(self.est[0] - self.body_yaw))
+        return float(self.enc[0] * np.sin(pan) + self.enc[1] * (1.0 - np.cos(pan)))
 
     def true_attitude(self) -> tuple[float, float, float]:
         yaw, pitch, roll = self.est + self.bias + self.resid
-        return float((yaw - self.compass_bias) % 360.0), float(pitch), float(roll)
+        yaw += self.encoder_error() - self.compass_bias - self.drift
+        return float(yaw % 360.0), float(pitch), float(roll)
 
 
 class SimVehicle:
@@ -62,7 +84,7 @@ class SimVehicle:
     KI = 0.8
     YAW_RATE = 60.0
 
-    def __init__(self, cfg: SimConfig, launch, rng: np.random.Generator):
+    def __init__(self, cfg: SimConfig, launch, rng: np.random.Generator, cal_rng: np.random.Generator):
         self.cfg = cfg
         self.rng = rng
         self.p = np.array(launch, float)
@@ -75,7 +97,8 @@ class SimVehicle:
         self.yaw_est = 0.0
         self.tilt = np.zeros(2)  # body pitch, roll (deg)
         self.body_rate = np.zeros(3)  # yaw, pitch, roll rates (deg/s)
-        self.gimbal = GimbalModel(cfg, rng, self.compass_bias)
+        self.gimbal = GimbalModel(cfg, rng, self.compass_bias, cal_rng)
+        self.strobe = strobe_offset(cfg, cal_rng)
         self.healthy = True
 
     # ---------------------------------------------------------------- dynamics
@@ -129,7 +152,7 @@ class SimVehicle:
         self.body_rate = 0.8 * self.body_rate + 0.2 * rates
         self.tilt = tilt
 
-        self.gimbal.step(dt, sp.gimbal_yaw_deg, sp.gimbal_pitch_deg, self.body_rate)
+        self.gimbal.step(dt, sp.gimbal_yaw_deg, sp.gimbal_pitch_deg, self.body_rate, self.yaw_est)
 
     # ---------------------------------------------------------------- outputs
     def estimated_state(self) -> VehicleState:
@@ -147,15 +170,28 @@ class SimBackend:
     def __init__(self, cfg: SimConfig):
         self.cfg = cfg
         self.rng = np.random.default_rng(cfg.seed)
-        self.vehicles = [SimVehicle(cfg, cfg.launch_positions[i], self.rng) for i in range(2)]
+        self.cal_rng = np.random.default_rng(cfg.seed + 7919)
+        self.vehicles = [SimVehicle(cfg, cfg.launch_positions[i], self.rng, self.cal_rng) for i in range(2)]
         self.t = 0.0
+        self._strobe_k = -1
 
     @property
     def launch_positions(self):
         return [np.array(p, float) for p in self.cfg.launch_positions]
 
     def states(self) -> tuple[VehicleState, VehicleState]:
-        return tuple(v.estimated_state() for v in self.vehicles)  # type: ignore[return-value]
+        sts = [v.estimated_state() for v in self.vehicles]
+        k = int(self.t * self.cfg.beacon_rate_hz + 1e-6)
+        if k != self._strobe_k:  # a strobe flash this tick: each camera looks for the other's
+            self._strobe_k = k
+            cams = self.camera_poses()
+            for i, (st, v) in enumerate(zip(sts, self.vehicles)):
+                o = self.vehicles[1 - i]
+                strobe = o.p + body_to_world(o.strobe, o.yaw_est - o.compass_bias)
+                st.strobe_bearing_deg = measure_strobe_bearing(
+                    cams[i].pos, (cams[i].yaw_deg, cams[i].pitch_deg, cams[i].roll_deg),
+                    (st.cam_yaw_deg, st.cam_pitch_deg, st.cam_roll_deg), strobe, self.cfg, self.cal_rng)
+        return tuple(sts)  # type: ignore[return-value]
 
     def camera_poses(self) -> tuple[CameraPose, CameraPose]:
         return tuple(v.camera_pose() for v in self.vehicles)  # type: ignore[return-value]

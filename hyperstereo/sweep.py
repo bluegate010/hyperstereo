@@ -17,26 +17,38 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .calibration import calibration_residual
 from .camera import cam_rotation, intrinsics
 from .config import ComfortConfig
 from .geometry import right_vec
-from .stereo import FeatureRectifier, auto_convergence, comfort_metrics, compose_sbs, ground_mask, make_dem_depth_fn
+from .stereo import FeatureRectifier, auto_convergence, calib_margin_px, comfort_metrics, compose_sbs, ground_mask, make_dem_depth_fn
 from .terrain import Terrain
 
 
-def render_case(T, dem, B, hfov, agl, yaw, W, H, comfort, rng, center_xy=(0.0, 0.0), mask=True):
+def render_case(T, dem, B, hfov, agl, yaw, W, H, comfort, rng, center_xy=(0.0, 0.0), mask=True,
+                yaw_ref="calib", calib_age_s=60.0):
     K = intrinsics(W, H, hfov)
     ground = float(T.height(*center_xy))
     c = np.array([center_xy[0], center_xy[1], ground + agl])
     pl, pr = c - right_vec(yaw) * B / 2, c + right_vec(yaw) * B / 2
-    # Realistic residual errors after gimbal stabilisation
-    Rl = cam_rotation(yaw + rng.normal(0, 1.0), -3 + rng.normal(0, 0.3), rng.normal(0, 0.3))
-    Rr = cam_rotation(yaw + rng.normal(0, 1.0), -3 + rng.normal(0, 0.3), rng.normal(0, 0.3))
+    if yaw_ref == "calib":
+        # Gimbals corrected by mutual-sighting calibration: what's left is the calibration
+        # residual (RTK, strobe, gimbal pan transfer, heading drift since calibration).
+        dy = [calibration_residual(B, rng, age_s=calib_age_s) for _ in range(2)]
+    else:
+        dy = rng.normal(0, 1.0, 2)  # compass + gimbal yaw bias, uncorrected
+    # Pitch/roll residuals after gimbal stabilisation (the rectifier removes these)
+    Rl = cam_rotation(yaw + dy[0], -3 + rng.normal(0, 0.3), rng.normal(0, 0.3))
+    Rr = cam_rotation(yaw + dy[1], -3 + rng.normal(0, 0.3), rng.normal(0, 0.3))
     il, rl = T.render(pl, Rl, K, W, H)
     ir, rr = T.render(pr, Rr, K, W, H)
-    res = FeatureRectifier(K).estimate(il, ir)
-    conv = auto_convergence(res, K, cam_rotation(yaw, -3, 0), pl + rng.normal(0, 1, 3),
-                            B + rng.normal(0, 1.4), dem)
+    res = FeatureRectifier(K).estimate(il, ir, yaw_deg=0.0 if yaw_ref == "calib" else None)
+    if yaw_ref == "calib":
+        conv = auto_convergence(res, K, cam_rotation(yaw, -3, 0), pl, B, None, known_rel_yaw_deg=0.0,
+                                inf_margin_px=calib_margin_px(K))
+    else:
+        conv = auto_convergence(res, K, cam_rotation(yaw, -3, 0), pl + rng.normal(0, 1, 3),
+                                B + rng.normal(0, 1.4), dem if yaw_ref == "dem" else None)
     ml = ground_mask(K, W, H, yaw, -3, 0, agl, B, comfort) if mask else np.zeros((H, W))
     cm = comfort_metrics(K, W, H, ((pl, Rl), (pr, Rr)), (rl, rr), conv.H, conv.shift_px, ml, comfort)
     sbs = compose_sbs(il, ir, conv.H, conv.shift_px, ml, ml, 1.0)
@@ -63,27 +75,35 @@ def main(argv=None):
     ap.add_argument("--cell", type=float, default=16.0,
                     help="terrain cell size, m (32 doubles the map to 32 km for very long baselines)")
     ap.add_argument("--seed", type=int, default=5)
+    ap.add_argument("--yaw-ref", choices=("calib", "dem", "none"), default="calib",
+                    help="calib: mutual-sighting calibration (no terrain data); dem: terrain elevation "
+                         "model; none: image-only cap")
+    ap.add_argument("--calib-age", type=float, default=60.0,
+                    help="seconds since the last yaw calibration (heading drift)")
+    ap.add_argument("--trials", type=int, default=1, help="random trials per setting (stills from the first)")
     a = ap.parse_args(argv)
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     comfort = ComfortConfig()
     T = Terrain.generate(cell=a.cell)
-    dem = make_dem_depth_fn(T)
+    dem = make_dem_depth_fn(T) if a.yaw_ref == "dem" else None
     rng = np.random.default_rng(a.seed)
     rows, stills = [], []
     for B, hfov, agl in itertools.product(*(map(float, s.split(",")) for s in (a.baselines, a.hfovs, a.agls))):
-        img, res, conv, cm = render_case(T, dem, B, hfov, agl, a.yaw, a.width, a.height, comfort, rng,
-                                         mask=not a.no_mask)
-        name = f"sbs_B{B:.0f}_fov{hfov:.0f}_agl{agl:.0f}.png"
-        cv2.imwrite(str(out / name), img)
-        stills.append(out / name)
-        rows.append({"file": name, "baseline_m": B, "hfov_deg": hfov, "agl_m": agl,
-                     "scale_factor": round(B / comfort.ipd_m), "lock": res.ok, "inliers": res.inliers,
-                     "conv": conv.method, **cm.as_dict(), "comfort_rating": ""})
-        print(f"B={B:5.0f} fov={hfov:3.0f} agl={agl:4.0f}  lock={res.ok} vert95={cm.vert_p95_deg:.3f} "
-              f"div={cm.max_divergence_deg:.3f} cross99={cm.crossed_p99_deg:.2f} "
-              f"viol={cm.violation_frac:.3f} masked={cm.masked_frac:.2f}")
+        for trial in range(a.trials):
+            img, res, conv, cm = render_case(T, dem, B, hfov, agl, a.yaw, a.width, a.height, comfort, rng,
+                                             mask=not a.no_mask, yaw_ref=a.yaw_ref, calib_age_s=a.calib_age)
+            name = f"sbs_B{B:.0f}_fov{hfov:.0f}_agl{agl:.0f}.png"
+            if trial == 0:
+                cv2.imwrite(str(out / name), img)
+                stills.append(out / name)
+            rows.append({"file": name if trial == 0 else "", "trial": trial, "baseline_m": B, "hfov_deg": hfov,
+                         "agl_m": agl, "scale_factor": round(B / comfort.ipd_m), "lock": res.ok,
+                         "inliers": res.inliers, "conv": conv.method, **cm.as_dict(), "comfort_rating": ""})
+            print(f"B={B:5.0f} fov={hfov:3.0f} agl={agl:4.0f} #{trial} lock={res.ok} conv={conv.method} "
+                  f"vert95={cm.vert_p95_deg:.3f} div={cm.max_divergence_deg:.3f} "
+                  f"cross99={cm.crossed_p99_deg:.2f} viol={cm.violation_frac:.3f} masked={cm.masked_frac:.2f}")
     with open(out / "results.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()

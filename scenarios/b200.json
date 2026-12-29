@@ -1,0 +1,14 @@
+{
+  "name": "b200",
+  "heading_deg": 0,
+  "baseline_m": 50,
+  "duration_s": 600,
+  "events": [
+    {"t": 1,   "cmd": {"start": true}},
+    {"t": 70,  "cmd": {"baseline_m": 200}},
+    {"t": 150, "cmd": {"rotate_deg": 90}},
+    {"t": 230, "cmd": {"rotate_deg": -180}},
+    {"t": 330, "cmd": {"baseline_m": 120}},
+    {"t": 400, "cmd": {"recover": true}}
+  ]
+}

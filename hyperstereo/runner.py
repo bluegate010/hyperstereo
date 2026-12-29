@@ -3,8 +3,13 @@
 Pass 1 flies the scenario: simulator + formation controller at 50 Hz, logging telemetry
 and the true camera poses at each video frame time.
 Pass 2 (optional, parallel) renders both eyes for each frame, runs the stereo
-pipeline (feature rectification, DEM convergence, ground mask), composes SBS video and
+pipeline (feature rectification, convergence, ground mask), composes SBS video and
 scores every frame against ground truth.
+
+Convergence needs to know the yaw between the two cameras (--yaw-ref):
+  calib  mutual-sighting calibration from the controller (default; no terrain data)
+  dem    predict feature distances from a terrain elevation model
+  none   image-only percentile cap (no yaw reference)
 
 Pass 2 runs offline, so the controller's `stereo_ok` input in pass 1 comes from the
 settle criteria alone. Pass 2 then checks that the rectifier actually had lock on
@@ -107,6 +112,7 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
             "cam_dyaw": round(float(((cams[1].yaw_deg - cams[0].yaw_deg + 180) % 360) - 180), 3),
             "cam_dpitch": round(cams[1].pitch_deg - cams[0].pitch_deg, 3),
             "cam_droll": round(cams[1].roll_deg - cams[0].roll_deg, 3),
+            "yaw_cal": int(out.yaw_calibrated),
         })
         if frame_fps > 0 and t >= next_frame and out.mode in (FORMATION_MODES | {Mode.HOLD}):
             next_frame = t + 1.0 / frame_fps
@@ -116,8 +122,9 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
                 "agl_est": float((states[0].pos[2] + states[1].pos[2]) / 2),
                 "heading": f.heading_deg,
                 "poses": [asdict(c) for c in cams],
-                "est": [{"pos": s.pos.tolist(), "yaw": s.cam_yaw_deg, "pitch": s.cam_pitch_deg,
-                         "roll": s.cam_roll_deg} for s in states],
+                "est": [{"pos": s.pos.tolist(), "yaw": (s.cam_yaw_deg + c) % 360.0, "pitch": s.cam_pitch_deg,
+                         "roll": s.cam_roll_deg} for s, c in zip(states, out.yaw_corr_deg)],
+                "yaw_cal": out.yaw_calibrated,
             })
         if out.land_now:
             backend.land()
@@ -153,6 +160,17 @@ def summarize_flight(rows: list[dict], events: list[str], cfg: Config) -> dict:
         s["stereo_dz_max_m"] = float(np.max(np.abs(dz)))
         for k in ("cam_dyaw", "cam_dpitch", "cam_droll"):
             s[f"stereo_{k}_p95_deg"] = float(np.percentile(np.abs([r[k] for r in np.array(rows)[stereo]]), 95))
+        # True yaw between the cameras, median per stereo segment: the static part that
+        # convergence has to get right (frame-to-frame jitter averages out).
+        seg, segs = [], []
+        for r, st in zip(rows, stereo):
+            if st:
+                seg.append(r["cam_dyaw"])
+            elif seg:
+                segs.append(seg); seg = []
+        if seg:
+            segs.append(seg)
+        s["stereo_cam_dyaw_segment_median_deg"] = [round(float(np.median(x)), 3) for x in segs]
     # Time from each maneuver start (STEREO -> FADING_OUT) back to STEREO.
     outs, gaps = None, []
     for r in rows:
@@ -169,15 +187,16 @@ def summarize_flight(rows: list[dict], events: list[str], cfg: Config) -> dict:
 _W: dict = {}
 
 
-def _worker_init(cfg_dict):
+def _worker_init(cfg_dict, yaw_ref="calib"):
     from .camera import intrinsics
     from .stereo import FeatureRectifier, make_dem_depth_fn
     from .terrain import Terrain
     cfg = Config(**{k: v for k, v in cfg_dict.items()})
     _W["cfg"] = cfg
+    _W["yaw_ref"] = yaw_ref
     _W["T"] = Terrain.generate()
     _W["K"] = intrinsics(cfg.camera.width, cfg.camera.height, cfg.camera.hfov_deg)
-    _W["dem"] = make_dem_depth_fn(_W["T"])
+    _W["dem"] = make_dem_depth_fn(_W["T"]) if yaw_ref == "dem" else None
     _W["rect"] = FeatureRectifier(_W["K"])
 
 
@@ -185,7 +204,7 @@ def _render_chunk(args):
     import cv2
 
     from .camera import cam_rotation
-    from .stereo import auto_convergence, comfort_metrics, compose_sbs, ground_mask
+    from .stereo import auto_convergence, calib_margin_px, comfort_metrics, compose_sbs, ground_mask
     chunk, outdir = args
     cfg, T, K, dem, rect = _W["cfg"], _W["T"], _W["K"], _W["dem"], _W["rect"]
     W, H = cfg.camera.width, cfg.camera.height
@@ -197,10 +216,15 @@ def _render_chunk(args):
             R = cam_rotation(p["yaw_deg"], p["pitch_deg"], p["roll_deg"])
             img, rg = T.render(np.array(p["pos"]), R, K, W, H)
             imgs.append(img); rngs.append(rg); Rs.append(R); ps.append(np.array(p["pos"]))
-        res = rect.estimate(imgs[0], imgs[1])
+        known = 0.0 if (_W["yaw_ref"] == "calib" and fr["yaw_cal"]) else None  # gimbals already corrected
+        if fr["alpha"] == 0.0:
+            rect.reset()  # don't smooth stereo estimates with 2D frames (gimbals may be panned or slewing)
+        res = rect.estimate(imgs[0], imgs[1], yaw_deg=known)
         el, er = fr["est"]
         Rl_est = cam_rotation(el["yaw"], el["pitch"], el["roll"])
-        conv = auto_convergence(res, K, Rl_est, np.array(el["pos"]), fr["baseline_est"], dem)
+        conv = auto_convergence(res, K, Rl_est, np.array(el["pos"]), fr["baseline_est"], dem,
+                                known_rel_yaw_deg=known,
+                                inf_margin_px=calib_margin_px(K) if known is not None else 1.0)
         ml = ground_mask(K, W, H, el["yaw"], el["pitch"], el["roll"], fr["agl_est"], fr["baseline_est"], cfg.comfort)
         mr = ground_mask(K, W, H, er["yaw"], er["pitch"], er["roll"], fr["agl_est"], fr["baseline_est"], cfg.comfort)
         cm = comfort_metrics(K, W, H, ((ps[0], Rs[0]), (ps[1], Rs[1])), rngs, conv.H, conv.shift_px, ml, cfg.comfort)
@@ -227,14 +251,14 @@ def _hud(frame, W, fr, res, conv):
             cv2.putText(frame, s, org, cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
 
 
-def render_frames(frames, cfg: Config, outdir: Path, workers: int) -> list[dict]:
+def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str = "calib") -> list[dict]:
     outdir.mkdir(parents=True, exist_ok=True)
     items = list(enumerate(frames))
     n = max(1, workers)
     size = max(1, int(np.ceil(len(items) / n)))
     chunks = [(items[i:i + size], str(outdir)) for i in range(0, len(items), size)]
     cfg_dict = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
-    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict,)) as ex:
+    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref)) as ex:
         out = [r for chunk in ex.map(_render_chunk, chunks) for r in chunk]
     return sorted(out, key=lambda r: r["idx"])
 
@@ -276,6 +300,9 @@ def main(argv=None):
     ap.add_argument("--rtk", action="store_true", help="RTK-grade GPS (2 cm) instead of ~1 m")
     ap.add_argument("--wind", type=float, default=None, help="mean wind speed m/s (from the west)")
     ap.add_argument("--baseline-max", type=float, default=None, help="override the maximum baseline, m")
+    ap.add_argument("--yaw-ref", choices=("calib", "dem", "none"), default="calib",
+                    help="how convergence learns the yaw between the cameras (see module docstring)")
+    ap.add_argument("--no-calib", action="store_true", help="skip the in-flight yaw calibration step")
     ap.add_argument("--sitl", action="store_true", help="fly two ArduPilot SITL instances instead of the built-in sim")
     a = ap.parse_args(argv)
 
@@ -288,6 +315,11 @@ def main(argv=None):
         cfg.controller.baseline_max_m = a.baseline_max
     if a.wind is not None:
         cfg.sim.wind_mean = (0.0, a.wind, 0.0)
+    if a.no_calib:
+        cfg.controller.calibrate = False
+    if cfg.controller.calibrate and not a.rtk:
+        print("warning: yaw calibration needs RTK; with ~1 m GPS the bearing between the drones is "
+              "only known to ~2 deg at B = 50 m. Pass --rtk.")
     scn = Scenario.load(a.scenario)
     out = Path(a.out) / scn.name
     out.mkdir(parents=True, exist_ok=True)
@@ -302,14 +334,15 @@ def main(argv=None):
         w.writeheader()
         w.writerows(rows)
     (out / "events.log").write_text("\n".join(events) + "\n")
-    summary = {"scenario": scn.name, "flight": summarize_flight(rows, events, cfg)}
+    summary = {"scenario": scn.name, "yaw_ref": a.yaw_ref, "calibrate": cfg.controller.calibrate,
+               "rtk": a.rtk, "flight": summarize_flight(rows, events, cfg)}
     print("\n".join(events))
 
     if a.render and frames:
         fdir = out / "frames"
         if fdir.exists():
             shutil.rmtree(fdir)
-        fm = render_frames(frames, cfg, fdir, a.workers)
+        fm = render_frames(frames, cfg, fdir, a.workers, a.yaw_ref)
         with open(out / "frames.csv", "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=list(fm[0]))
             w.writeheader()

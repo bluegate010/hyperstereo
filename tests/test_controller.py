@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from hyperstereo.calibration import bearing_deg
 from hyperstereo.config import Config
 from hyperstereo.controller import FormationController, Mode, PilotInput, VehicleState
 from hyperstereo.geometry import Formation, step_heading, wrap_deg
@@ -8,9 +9,12 @@ from hyperstereo.runner import Scenario, fly, summarize_flight
 
 
 def perfect_states(out):
-    """Vehicles that sit exactly on their setpoints with perfect gimbals."""
+    """Vehicles that sit exactly on their setpoints with perfect gimbals and strobe sightings."""
+    sps = (out.left, out.right)
     return tuple(VehicleState(pos=sp.pos.copy(), vel=np.zeros(3), cam_yaw_deg=sp.gimbal_yaw_deg,
-                              cam_pitch_deg=sp.gimbal_pitch_deg) for sp in (out.left, out.right))
+                              cam_pitch_deg=sp.gimbal_pitch_deg,
+                              strobe_bearing_deg=bearing_deg(sp.pos, sps[1 - i].pos))
+                 for i, sp in enumerate(sps))
 
 
 def run_ideal(ctrl, pilot_fn, seconds, dt=0.02, t0=0.0):
@@ -151,3 +155,51 @@ def test_gimbals_do_not_slew_until_fade_out_completes():
     assert fading and all(o.left.gimbal_yaw_deg == pytest.approx(0.0) for o in fading)
     transit = [o for _, o in log if o.mode == Mode.TRANSIT]
     assert transit and transit[0].left.gimbal_yaw_deg == pytest.approx(90.0)
+
+
+def test_mutual_sighting_calibration_recovers_camera_yaw_errors():
+    """Each camera's true yaw is its estimate plus an unknown error. Strobe sightings plus
+    the (RTK) positions must recover the errors, and the gimbal commands must cancel them."""
+    cfg = Config().controller
+    err = (1.7, -0.9)
+    ctrl = FormationController(cfg, np.array([0.0, -5.0, 0.0]), np.array([0.0, 5.0, 0.0]),
+                               heading_deg=20.0, baseline_m=60.0)
+    ll, lr = ctrl.launch
+    states = (VehicleState(ll.copy(), np.zeros(3)), VehicleState(lr.copy(), np.zeros(3)))
+    t, modes = 0.0, []
+    while t < 120.0:
+        out = ctrl.update(t, 0.02, PilotInput(start=t < 0.01), states)
+        modes.append(out.mode)
+        sps = (out.left, out.right)
+        # perfect gimbal tracking of the command; the image sees the true (biased) attitude
+        states = tuple(VehicleState(pos=sp.pos.copy(), vel=np.zeros(3), cam_yaw_deg=sp.gimbal_yaw_deg,
+                                    cam_pitch_deg=sp.gimbal_pitch_deg,
+                                    strobe_bearing_deg=(bearing_deg(sp.pos, sps[1 - i].pos) - err[i]) % 360)
+                       for i, sp in enumerate(sps))
+        if out.mode == Mode.STEREO:
+            break
+        t += 0.02
+    assert Mode.CALIBRATING in modes and out.mode == Mode.STEREO
+    assert out.yaw_calibrated
+    assert np.allclose(out.yaw_corr_deg, err, atol=1e-6)
+    # true camera yaw = command + error = formation heading
+    for sp, e in zip((out.left, out.right), err):
+        assert wrap_deg(sp.gimbal_yaw_deg + e - out.formation.heading_deg) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_calibration_times_out_without_sightings():
+    cfg = Config().controller
+    ctrl = FormationController(cfg, np.array([0.0, -5.0, 0.0]), np.array([0.0, 5.0, 0.0]), baseline_m=50.0)
+    ll, lr = ctrl.launch
+    states = (VehicleState(ll.copy(), np.zeros(3)), VehicleState(lr.copy(), np.zeros(3)))
+    events, t = [], 0.0
+    while t < 120.0:
+        out = ctrl.update(t, 0.02, PilotInput(start=t < 0.01), states)
+        events += out.events
+        states = tuple(VehicleState(pos=sp.pos.copy(), vel=np.zeros(3), cam_yaw_deg=sp.gimbal_yaw_deg,
+                                    cam_pitch_deg=sp.gimbal_pitch_deg) for sp in (out.left, out.right))
+        if out.mode == Mode.STEREO:
+            break
+        t += 0.02
+    assert out.mode == Mode.STEREO and not out.yaw_calibrated
+    assert any("calibration timed out" in e for e in events)
