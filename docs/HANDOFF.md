@@ -53,7 +53,7 @@ The project plan has six phases:
 | `hyperstereo/live.py` + `hyperstereo/viewer/` | Real-time viewer: Python server plus a three.js browser page (gamepad or keyboard) |
 | `scenarios/*.json` | `tour`, `fault`, `sitl_short`, `b500`, `b200`, `hover200` |
 | `scripts/start_sitl.sh` | Starts two SITL instances (TCP 5760 for left, 5770 for right) |
-| `tests/` | 25 tests: controller, calibration, stereo pipeline, live server |
+| `tests/` | 26 tests: controller, calibration, stereo pipeline, live server |
 | `docs/eval-baseline-500m.md` | Long-baseline evaluation |
 | `docs/yaw-calibration.md` | Yaw calibration without terrain data: design and results |
 
@@ -68,6 +68,8 @@ How to run everything is in `README.md`.
   - Tour: 4 maneuvers, no holds, landed by LAND mode.
   - Stereo: worst vertical error 0.10°, worst divergence 0.03°.
   - Fault scenario: HOLD, resume at the interrupted heading, back to stereo, landed.
+  - With yaw calibration (`--rtk`, no terrain data): tour has 0 divergent frames
+    (worst 0.025°); fault scenario recalibrates after resume.
 - **Real-time viewer:** launch, assembly, stereo, rotation, fault/HOLD/resume, reset, and
   all view modes (SBS, anaglyph, 2D, cross-eyed) were tested in headless Chromium.
   **It hasn't been tested with a physical gamepad, a GPU or a headset.**
@@ -94,7 +96,7 @@ How to run everything is in `README.md`.
 |---|---|---|
 | **Heading drift between yaw calibrations** (the terrain-data dependency is gone, R1 done in sim) | At 200 m with ~1 min stereo segments, up to 0.18° divergence in a few frames; real drift rate unknown (model is a guess) | R1b, Phase 2 measurement |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
-| Calibration not yet run against ArduPilot SITL | The SITL backend produces strobe sightings but is untested | Run `--sitl --rtk` |
+| Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
 | Ground mask assumes flat ground at height above launch | Hills above the horizon go unmasked; wrong if the site is higher or lower than launch | R2, R3 |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
@@ -117,7 +119,8 @@ How to run everything is in `README.md`.
   - Is the ground mask acceptable, or should the stereo be letterboxed?
   - What camera pitch is preferred?
   - Is a fixed 2D source during maneuvers OK?
-- **R1. Remove the terrain-data dependency: the drones sight each other. Done in sim.**
+- **R1. Remove the terrain-data dependency: the drones sight each other. Done in sim and
+  validated against ArduPilot SITL.**
   A CALIBRATING state after every maneuver pans each gimbal to sight the other drone's
   strobe and cancels each camera's yaw error. It costs at most about 1 s per maneuver.
   - Tour: 0 divergent frames, worst 0.03°, the same as the DEM method.
@@ -127,7 +130,7 @@ How to run everything is in `README.md`.
 - **R1b. Drift tracker from the stereo pair.** Right after calibration the disparity gives
   true depth, so slow changes in distant features' disparity measure heading drift and
   can be corrected continuously. This avoids periodic recalibration, which costs 7–15%
-  of stereo time (`calib_interval_s`). Also run calibration against SITL (`--sitl --rtk`).
+  of stereo time (`calib_interval_s`).
 - **R2. Mask from the stereo pair's own depth.** Once yaw is known (R1), measure
   disparity directly from the rectified pair (dense stereo matching on a companion
   computer, e.g. a Jetson) and mask where it exceeds the limit. This replaces the

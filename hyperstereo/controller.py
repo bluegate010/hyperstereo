@@ -157,11 +157,17 @@ class FormationController:
     def _calibrate_step(self, dt: float, states) -> None:
         cfg = self.cfg
         self.cal_elapsed += dt
+        # Sight only when both drones are near their slots and nearly still: on real autopilots
+        # the position estimate lags truth in motion (biasing the RTK bearing), and a drone
+        # far from its slot isn't abeam, so its strobe can fall outside the detection cone.
+        quiet = all(np.linalg.norm(st.pos - slot) <= cfg.calib_pos_tol_m
+                    and np.linalg.norm(st.vel - self.center_vel) <= cfg.calib_vel_tol_mps
+                    for st, slot in zip(states, self.formation.slots()))
         if self.cal_phase == "point":
-            if all(abs(wrap_deg(st.cam_yaw_deg - y)) <= cfg.calib_point_tol_deg
-                   for st, y in zip(states, self._sighting_yaws())):
+            if quiet and all(abs(wrap_deg(st.cam_yaw_deg - y)) <= cfg.calib_point_tol_deg
+                             for st, y in zip(states, self._sighting_yaws())):
                 self.cal_phase = "measure"
-        elif self.cal_phase == "measure":
+        elif self.cal_phase == "measure" and quiet:
             self.cal_dwell += dt
             for i, st in enumerate(states):
                 if st.strobe_bearing_deg is not None:

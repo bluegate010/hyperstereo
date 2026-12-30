@@ -42,7 +42,9 @@ class ControllerConfig:
     calib_point_tol_deg: float = 0.1      # gimbal must be this close to the sighting angle
     calib_dwell_s: float = 1.0            # time spent collecting strobe bearings
     calib_min_samples: int = 5
-    calib_timeout_s: float = 8.0          # give up and keep the previous calibration
+    calib_pos_tol_m: float = 3.0          # take sightings only with each drone this close to its slot
+    calib_vel_tol_mps: float = 0.5        # ... and moving this slowly (estimate lag biases the bearing)
+    calib_timeout_s: float = 30.0         # give up and keep the previous calibration
     calib_interval_s: float = 0.0         # >0: leave stereo to recalibrate after this long (heading drift)
 
     # Safety

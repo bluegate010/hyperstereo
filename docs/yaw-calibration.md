@@ -1,6 +1,6 @@
 # Yaw calibration without terrain data (mutual sighting)
 
-*Prototype in simulation. Roadmap item R1 in [`HANDOFF.md`](HANDOFF.md).*
+*Prototype in simulation, validated against ArduPilot SITL. Roadmap item R1 in [`HANDOFF.md`](HANDOFF.md).*
 
 ## Why
 
@@ -18,7 +18,8 @@ already 2D), the controller enters a new **CALIBRATING** state:
 
 1. The left camera pans 90° right and the right camera pans 90° left, so each one sees
    the other drone's strobe.
-2. For 1 s (10 strobe flashes), each camera turns the strobe's pixel position into a
+2. Once both drones are within 3 m of their slots and moving under 0.5 m/s, then for 1 s
+   (10 strobe flashes), each camera turns the strobe's pixel position into a
    world bearing using its *estimated* attitude. RTK gives the true bearing between the
    drones. The median difference is that camera's yaw error.
 3. The gimbals swing back, and from then on each gimbal's yaw command subtracts its
@@ -28,9 +29,11 @@ The stereo pipeline then knows the relative yaw is about 0. The rectifier holds 
 fixed and fits only pitch and roll, and convergence places infinity 0.25° in front of
 zero disparity. **No terrain data and no trusted compass are needed.**
 
-Calibration overlaps with the drones settling into position, so it costs **at most
-about 1 s** per maneuver: the gaps without stereo went from 12.0/24.2 s to 12.9/24.7 s in
-the tour.
+The gimbals pan while the drones are still closing on their slots, so calibration
+overlaps with settling. In the built-in sim the drones track their slots tightly, and it
+costs **at most about 1 s** per maneuver (tour gaps 12.0/24.2 s → 12.9/24.7 s). On
+ArduCopter they arrive 10–30 m behind and still moving, so waiting for them to stop costs
+**1.3–3.5 s** per maneuver (see the SITL section).
 
 In the live viewer, the 2D feed holds the last forward view while the gimbals are
 panned. A real ground station would freeze the frame the same way.
@@ -104,6 +107,31 @@ Worst divergence over 6 trials:
 
 With calibration or the DEM, vertical error stayed at or below 0.10° and every trial had lock.
 
+### ArduPilot SITL (two ArduCopter 4.5 instances, RTK-grade GPS noise)
+
+The first SITL run found a problem the built-in sim couldn't show. ArduCopter lags 10–30 m
+behind the formation slots after a rotation, and calibration was sighting while the
+drones were still closing at about 6 m/s. The autopilot's position estimate lags the
+truth in motion, which biased the RTK bearing. The other drone also sat up to about 17°
+off-axis, so some flashes fell outside the detection cone (6–8 sightings instead of 10).
+One calibration came out 0.17° off, and the following segment had a 0.12° divergence.
+
+**Fix:** sightings are only taken once both drones are within 3 m of their slots and
+moving under 0.5 m/s (`calib_pos_tol_m`, `calib_vel_tol_mps`), with a regression test.
+
+| SITL tour | Sightings per calibration | Yaw between cameras (median per segment) | Worst divergence | Frames diverging > 0.1° | Worst vertical p95 | Stereo gaps |
+|---|---|---|---|---|---|---|
+| Before the fix | 6–10 | −0.17 … +0.03° | 0.12° | 1 | 0.10° | 12.9, 34.0, 12.2 s |
+| **After the fix** | **10 every time** | −0.10 … +0.09° | **0.025°** | **0** | 0.12° | 14.2, 37.5, 13.5 s |
+
+- **Fault scenario on SITL:** HOLD, resume, recalibration (10/10 sightings), stereo,
+  landed.
+- **Built-in sim Monte Carlo after the fix** (8 seeds, B200): unchanged within noise (4.9%
+  of stereo time over 0.25°, against 4.6% before), for about 2% less stereo time.
+- **Not exercised:** SITL has no gimbal or camera, so the gimbal and strobe sightings
+  still come from the same simulated models. What SITL validates is calibration
+  against real ArduCopter position estimates, lag and dynamics.
+
 ### Bugs found and fixed along the way
 
 - **Runaway rectifier yaw (affected every mode).** Vertical residuals barely constrain
@@ -141,8 +169,9 @@ With calibration or the DEM, vertical error stayed at or below 0.10° and every 
   method with the DEM built from the stereo pair itself.
 - **Measure real drift and gimbal pan repeatability early (Phase 2).** One drone, a
   strobe on a surveyed ground point, repeated sightings at 0° and 90° pan over 10 minutes.
-- **Validate against ArduPilot SITL.** The SITL backend produces strobe sightings too,
-  but this prototype was only run in the built-in sim; this container had no ArduPilot build.
+- **Calibrate on the move.** Waiting for the drones to stop costs 1.3–3.5 s per maneuver on
+  ArduCopter. With time-synchronised position and video (and position-estimate lag
+  compensated), sightings could be taken during the final approach instead.
 - **Make the infinity margin adaptive.** Grow it with time since calibration (from
   `residual_sigma_deg`) instead of using a fixed 0.25°.
 
@@ -156,6 +185,9 @@ python -m hyperstereo.runner scenarios/tour.json --rtk --render --fps 1 --no-cal
 ```
 ```bash
 python -m hyperstereo.runner scenarios/b200.json --rtk --render --fps 1
+```
+```bash
+python -m hyperstereo.runner scenarios/tour.json --sitl --rtk --render --fps 1
 ```
 ```bash
 python -m hyperstereo.sweep --yaw-ref calib --baselines 50,100,150,200 --hfovs 60 --width 480 --height 270 --trials 6

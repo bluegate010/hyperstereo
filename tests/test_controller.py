@@ -203,3 +203,23 @@ def test_calibration_times_out_without_sightings():
         t += 0.02
     assert out.mode == Mode.STEREO and not out.yaw_calibrated
     assert any("calibration timed out" in e for e in events)
+
+
+def test_calibration_waits_until_drones_are_settled():
+    """Sightings taken while the drones are still converging on their slots are biased by
+    position-estimate lag (seen on ArduCopter SITL), so none may be used until they're still."""
+    cfg = Config().controller
+    ctrl = FormationController(cfg, np.array([0.0, -5.0, 0.0]), np.array([0.0, 5.0, 0.0]), baseline_m=50.0)
+    ctrl.mode = Mode.CALIBRATING
+    ctrl._arrived("test")
+    sl, sr = ctrl.formation.slots()
+    t = 0.0
+    for _ in range(200):  # 4 s on the slots but still moving at 3 m/s, gimbals on target
+        yl, yr = ctrl._sighting_yaws()
+        states = tuple(VehicleState(pos=p.copy(), vel=np.array([3.0, 0.0, 0.0]), cam_yaw_deg=y,
+                                    strobe_bearing_deg=bearing_deg(p, q) - 1.0)
+                       for p, q, y in ((sl, sr, yl), (sr, sl, yr)))
+        out = ctrl.update(t, 0.02, PilotInput(), states)
+        t += 0.02
+    assert out.mode == Mode.CALIBRATING and not out.yaw_calibrated
+    assert ctrl.cal_samples == ([], [])

@@ -73,7 +73,7 @@ ARDUPILOT=~/ardupilot scripts/start_sitl.sh 3
 ```
 
 ```bash
-python -m hyperstereo.runner scenarios/tour.json --sitl
+python -m hyperstereo.runner scenarios/tour.json --sitl --rtk
 ```
 
 Add `--render --fps 1` to render and score stereo from the SITL flight. SITL's
@@ -189,8 +189,9 @@ See [`docs/eval-baseline-500m.md`](docs/eval-baseline-500m.md) for what changes 
 - [x] Rotate / settle / lock state machine with fades, HOLD failsafe and resume
 - [x] Assembly and recovery with altitude-separated crossing
 - [x] Stereo pipeline: rectification, divergence-safe convergence, ground mask
-- [x] Yaw reference without terrain data: mutual-sighting calibration (sim only; not yet
-      run against SITL)
+- [x] Yaw reference without terrain data: mutual-sighting calibration. Built-in sim and
+      SITL (`--sitl --rtk`): tour 0 divergent frames, worst 0.025°; fault scenario
+      recalibrates after resume.
 - [x] Ground-truth comfort scoring, SBS video output, comfort sweep
 - [ ] **Headset trials**: watch `out/sweep/ladder.mp4` and the scenario videos in an
       SBS-capable headset and fill in `comfort_rating` in `out/sweep/results.csv`, then
