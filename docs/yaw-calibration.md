@@ -147,7 +147,7 @@ moving under 0.5 m/s (`calib_pos_tol_m`, `calib_vel_tol_mps`), with a regression
 `hyperstereo/drift.py`, `--yaw-ref track`. Calibration fixes the yaw at one moment; the
 tracker holds it there for the rest of the stereo segment:
 
-1. For the first 5 s after a calibration, convergence trusts the calibration. Every
+1. For the first 2 s after a calibration, convergence trusts the calibration. Every
    frame's matched features are triangulated (disparity → depth, placed in the world with
    the RTK pose) into a point cloud: a small terrain model built from the stereo pair, no
    terrain data needed. Using several frames averages out per-frame gimbal jitter, which
@@ -181,9 +181,35 @@ between the cameras wandered up to about 1°, and the tracker followed it. Calib
 alone survived that only because the feature-based safety cap had distant mountains in
 view.
 
-Not yet exercised: the tracker on SITL flights (it's image-side, so it should be
-independent of the autopilot), and views with few distant features (sky plus nearby
-ground only), where the cloud covers less of the frame.
+(The built-in sim rows used a 5 s reference window; with the 2 s default they're unchanged:
+hover at drift 0.5° worst 0.038°, B200 worst 0°.)
+
+### Tracker on ArduPilot SITL
+
+Each SITL flight was rendered once with the tracker, then re-rendered from the saved flight
+with calibration only (`--replay`), so both rows are the identical flight.
+
+| SITL flight | Calibration only | Calibration + tracker, 5 s reference | **Calibration + tracker, 2 s reference (default)** |
+|---|---|---|---|
+| Tour, default drift | worst 0.004°, 0 frames > 0.1° | worst 0°, 0 frames | — |
+| B200, drift σ 0.5° (2.5× the guess) | worst 0.60°, 39 of 244 frames | worst 0.13°, 11 frames | **worst 0.13°, 3 frames** |
+
+Vertical error was unchanged (worst p95 0.11–0.14°), and every stereo frame had lock.
+
+The remaining frames are all in the last stereo segment of the heavy-drift flight. The
+right camera's heading had wandered about 0.8° since the previous calibration (about 2.8σ
+even for this drift setting). The calibration that followed left −0.16° between the
+cameras, and drift continued during the reference window. The tracker holds whatever
+error the cloud was built with, so it held about −0.25°, just past the 0.25° margin. A
+shorter reference window inherits less drift: 11 → 3 frames, now the default. The
+worst frame (0.13°) is the first frame after that calibration, before tracking starts.
+
+So with the tracker the limit is the calibration residual plus drift during the
+reference window, not drift over the whole segment. Rarely, with very fast drift, that
+can still exceed the margin by about 0.1°.
+
+Not yet exercised: views with few distant features (sky plus nearby ground only), where
+the cloud covers less of the frame.
 
 ## Conclusions
 

@@ -129,12 +129,14 @@ How to run everything is in `README.md`.
     The drift tracker (R1b) removes these.
 
   Details: `docs/yaw-calibration.md`. Backup: dual-antenna GNSS heading (ArduPilot "GPS for yaw").
-- **R1b. Drift tracker from the stereo pair. Done in sim** (`hyperstereo/drift.py`,
-  default `--yaw-ref track`). For 5 s after each calibration, features are triangulated
+- **R1b. Drift tracker from the stereo pair. Done in sim and on SITL** (`hyperstereo/drift.py`,
+  default `--yaw-ref track`). For 2 s after each calibration, features are triangulated
   into a point cloud. After that, the cloud predicts each feature's disparity, and the
   offset gives the heading drift. Result: 0 divergent frames in every flight, including a
-  5-minute hover at 2.5× the guessed drift rate (was up to 0.19°). No periodic
-  recalibration is needed.
+  5-minute hover at 2.5× the guessed drift rate (was up to 0.19°). On SITL at that drift
+  rate: 3 of 244 frames over 0.1° (worst 0.13°), against 39 (worst 0.60°) with calibration
+  alone, on the same flight. What's left is the calibration residual plus drift during the
+  2 s reference window. No periodic recalibration is needed.
 - **R2. Mask from the stereo pair's own depth.** Once yaw is known (R1), measure
   disparity directly from the rectified pair (dense stereo matching on a companion
   computer, e.g. a Jetson) and mask where it exceeds the limit. This replaces the

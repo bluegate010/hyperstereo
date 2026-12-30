@@ -5,8 +5,8 @@ but each heading reference then wanders (about 0.1-0.3 deg per minute in the sim
 guess). Re-calibrating means leaving stereo, so this tracks the wander continuously:
 
 1. Right after a calibration the relative yaw is known (about 0), so the disparity of
-   each matched feature gives its true depth. Features from every frame in the first few
-   seconds are stored as a world-frame point cloud: a small terrain model of what's in
+   each matched feature gives its true depth. Features from every frame in the first
+   2 s are stored as a world-frame point cloud: a small terrain model of what's in
    view, built from the stereo pair itself. Using several frames averages out each
    frame's gimbal jitter, which a single reference frame would lock in.
 2. On every later frame, the cloud plus the RTK poses predicts each feature's
@@ -39,7 +39,7 @@ from .stereo import Convergence, RectifyResult, auto_convergence, calib_margin_p
 class DriftTracker:
     def __init__(self, K: np.ndarray, angle_tol_deg: float = 0.3, k: int = 4, min_disp_px: float = 0.3,
                  max_range_m: float = 30000.0, refresh_frac: float = 0.5, max_points: int = 20000,
-                 ref_window_s: float = 5.0):
+                 ref_window_s: float = 2.0):
         self.K = K
         self.tol = 2.0 * np.sin(np.radians(angle_tol_deg) / 2.0)  # chord length on the unit sphere
         self.k = k

@@ -57,7 +57,10 @@ python -m hyperstereo.sweep --baselines 25,50,75,100,150 --hfovs 45,60
 Options: `--rtk` (2 cm GPS; needed for yaw calibration), `--wind 10`, `--seed N`,
 `--width/--height/--hfov`, `--yaw-ref track|calib|dem|none` (how convergence learns the yaw
 between the cameras; default `track`, calibration plus image-based drift tracking, which needs
-no terrain data), `--no-calib`, `--compass-drift 0.5`.
+no terrain data), `--no-calib`, `--compass-drift 0.5`, `--track-ref 2` (drift tracker reference
+window, s). Every `--render` run saves `flight.pkl`; `--replay <out>/<scenario>/flight.pkl`
+re-renders that exact flight (with a different `--out`), e.g. to compare `--yaw-ref` options on
+one SITL flight.
 
 Outputs go to `out/<scenario>/`: `telemetry.csv` (50 Hz), `events.log` (mode changes),
 `frames.csv` (per-frame stereo metrics), `summary.json` and `sbs.mp4`.

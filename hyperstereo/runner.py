@@ -188,7 +188,7 @@ def summarize_flight(rows: list[dict], events: list[str], cfg: Config) -> dict:
 _W: dict = {}
 
 
-def _worker_init(cfg_dict, yaw_ref="track"):
+def _worker_init(cfg_dict, yaw_ref="track", track_ref_s=2.0):
     from .camera import intrinsics
     from .stereo import FeatureRectifier, make_dem_depth_fn
     from .terrain import Terrain
@@ -200,7 +200,7 @@ def _worker_init(cfg_dict, yaw_ref="track"):
     _W["dem"] = make_dem_depth_fn(_W["T"]) if yaw_ref == "dem" else None
     _W["rect"] = FeatureRectifier(_W["K"])
     from .drift import DriftTracker
-    _W["track"] = DriftTracker(_W["K"])
+    _W["track"] = DriftTracker(_W["K"], ref_window_s=track_ref_s)
 
 
 def _render_chunk(args):
@@ -265,7 +265,8 @@ def _hud(frame, W, fr, res, conv):
             cv2.putText(frame, s, org, cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
 
 
-def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str = "track") -> list[dict]:
+def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str = "track",
+                  track_ref_s: float = 2.0) -> list[dict]:
     outdir.mkdir(parents=True, exist_ok=True)
     items = list(enumerate(frames))
     n = max(1, workers)
@@ -282,7 +283,7 @@ def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str 
         min(bins, key=len).extend(g)
     chunks = [(sorted(b, key=lambda x: x[0]), str(outdir)) for b in bins if b]
     cfg_dict = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
-    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref)) as ex:
+    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref, track_ref_s)) as ex:
         out = [r for chunk in ex.map(_render_chunk, chunks) for r in chunk]
     return sorted(out, key=lambda r: r["idx"])
 
@@ -328,8 +329,13 @@ def main(argv=None):
     ap.add_argument("--yaw-ref", choices=("track", "calib", "dem", "none"), default="track",
                     help="how convergence learns the yaw between the cameras (see module docstring)")
     ap.add_argument("--no-calib", action="store_true", help="skip the in-flight yaw calibration step")
+    ap.add_argument("--track-ref", type=float, default=2.0,
+                    help="drift tracker: seconds after calibration used to build the reference cloud")
     ap.add_argument("--compass-drift", type=float, default=None,
                     help="heading-reference drift sigma, deg (default from SimConfig)")
+    ap.add_argument("--replay", default=None,
+                    help="skip the flight: re-render a flight saved by an earlier --render run "
+                         "(<out>/<scenario>/flight.pkl), e.g. to compare --yaw-ref on one SITL flight")
     ap.add_argument("--sitl", action="store_true", help="fly two ArduPilot SITL instances instead of the built-in sim")
     a = ap.parse_args(argv)
 
@@ -353,11 +359,19 @@ def main(argv=None):
     out = Path(a.out) / scn.name
     out.mkdir(parents=True, exist_ok=True)
 
-    backend = None
-    if a.sitl:
-        from .sitl import SitlBackend
-        backend = SitlBackend(cfg.sim)
-    rows, frames, events = fly(scn, cfg, a.fps if a.render else 0.0, backend)
+    import pickle
+    if a.replay:
+        with open(a.replay, "rb") as fh:
+            rows, frames, events = pickle.load(fh)
+    else:
+        backend = None
+        if a.sitl:
+            from .sitl import SitlBackend
+            backend = SitlBackend(cfg.sim)
+        rows, frames, events = fly(scn, cfg, a.fps if a.render else 0.0, backend)
+        if a.render:
+            with open(out / "flight.pkl", "wb") as fh:
+                pickle.dump((rows, frames, events), fh)
     with open(out / "telemetry.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
@@ -371,7 +385,7 @@ def main(argv=None):
         fdir = out / "frames"
         if fdir.exists():
             shutil.rmtree(fdir)
-        fm = render_frames(frames, cfg, fdir, a.workers, a.yaw_ref)
+        fm = render_frames(frames, cfg, fdir, a.workers, a.yaw_ref, a.track_ref)
         with open(out / "frames.csv", "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=list(fm[0]))
             w.writeheader()

@@ -95,7 +95,7 @@ def test_drift_tracker_recovers_heading_drift_after_moving(terrain, B, drift):
     yaw = 30.0
     tr = DriftTracker(K)
     rect = FeatureRectifier(K)
-    # reference window (t < 5 s), then three consecutive frames after the drift so the
+    # reference window (first 2 s), then three consecutive frames after the drift so the
     # rectifier yaw feedback converges
     for t, fwd, dyaw in ((0.0, 0.0, 0.0), (6.0, 80.0, drift), (6.1, 80.0, drift), (6.2, 80.0, drift)):
         ctr = np.array([0.0, 0.0, 100.0]) + forward_vec(yaw) * fwd
