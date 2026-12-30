@@ -93,6 +93,7 @@ class Output:
     events: list[str] = field(default_factory=list)
     yaw_corr_deg: tuple[float, float] = (0.0, 0.0)  # calibrated camera yaw errors (L, R)
     yaw_calibrated: bool = False
+    cal_count: int = 0              # increments on each successful calibration
 
 
 def _bearing(frm: np.ndarray, to: np.ndarray) -> float:
@@ -133,6 +134,7 @@ class FormationController:
         self.cal_dwell = 0.0
         self.cal_samples: tuple[list[float], list[float]] = ([], [])
         self.last_cal_t = 0.0
+        self.cal_count = 0
 
     # ------------------------------------------------------------------ helpers
     def _set_mode(self, m: Mode, why: str = "") -> None:
@@ -179,6 +181,7 @@ class FormationController:
                 self.yaw_corr = np.array([float(np.median(x)) for x in self.cal_samples])
                 self.yaw_calibrated = True
                 self.last_cal_t = self.t
+                self.cal_count += 1
                 self._set_mode(Mode.SETTLING, f"yaw calibrated: L {self.yaw_corr[0]:+.2f}, "
                                               f"R {self.yaw_corr[1]:+.2f} deg ({n[0]}/{n[1]} sightings)")
                 return
@@ -375,7 +378,7 @@ class FormationController:
         return Output(*self._setpoints(states), mode=self.mode, stereo_alpha=self.alpha,
                       mono_source=self.mono_source, formation=self.formation, land_now=land_now,
                       events=self._drain_events(), yaw_corr_deg=tuple(float(c) for c in self.yaw_corr),
-                      yaw_calibrated=self.yaw_calibrated)
+                      yaw_calibrated=self.yaw_calibrated, cal_count=self.cal_count)
 
     def _setpoints(self, states) -> tuple[Setpoint, Setpoint]:
         f = self.formation

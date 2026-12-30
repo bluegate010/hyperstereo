@@ -7,7 +7,8 @@ pipeline (feature rectification, convergence, ground mask), composes SBS video a
 scores every frame against ground truth.
 
 Convergence needs to know the yaw between the two cameras (--yaw-ref):
-  calib  mutual-sighting calibration from the controller (default; no terrain data)
+  track  calibration plus image-based drift tracking (default; no terrain data)
+  calib  mutual-sighting calibration from the controller only
   dem    predict feature distances from a terrain elevation model
   none   image-only percentile cap (no yaw reference)
 
@@ -124,7 +125,7 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
                 "poses": [asdict(c) for c in cams],
                 "est": [{"pos": s.pos.tolist(), "yaw": (s.cam_yaw_deg + c) % 360.0, "pitch": s.cam_pitch_deg,
                          "roll": s.cam_roll_deg} for s, c in zip(states, out.yaw_corr_deg)],
-                "yaw_cal": out.yaw_calibrated,
+                "yaw_cal": out.yaw_calibrated, "cal_count": out.cal_count,
             })
         if out.land_now:
             backend.land()
@@ -187,7 +188,7 @@ def summarize_flight(rows: list[dict], events: list[str], cfg: Config) -> dict:
 _W: dict = {}
 
 
-def _worker_init(cfg_dict, yaw_ref="calib"):
+def _worker_init(cfg_dict, yaw_ref="track"):
     from .camera import intrinsics
     from .stereo import FeatureRectifier, make_dem_depth_fn
     from .terrain import Terrain
@@ -198,6 +199,8 @@ def _worker_init(cfg_dict, yaw_ref="calib"):
     _W["K"] = intrinsics(cfg.camera.width, cfg.camera.height, cfg.camera.hfov_deg)
     _W["dem"] = make_dem_depth_fn(_W["T"]) if yaw_ref == "dem" else None
     _W["rect"] = FeatureRectifier(_W["K"])
+    from .drift import DriftTracker
+    _W["track"] = DriftTracker(_W["K"])
 
 
 def _render_chunk(args):
@@ -209,6 +212,9 @@ def _render_chunk(args):
     cfg, T, K, dem, rect = _W["cfg"], _W["T"], _W["K"], _W["dem"], _W["rect"]
     W, H = cfg.camera.width, cfg.camera.height
     rect.reset()
+    tracker = _W["track"]
+    tracker.reset()
+    cal_id = None
     results = []
     for idx, fr in chunk:
         imgs, rngs, Rs, ps = [], [], [], []
@@ -216,15 +222,23 @@ def _render_chunk(args):
             R = cam_rotation(p["yaw_deg"], p["pitch_deg"], p["roll_deg"])
             img, rg = T.render(np.array(p["pos"]), R, K, W, H)
             imgs.append(img); rngs.append(rg); Rs.append(R); ps.append(np.array(p["pos"]))
-        known = 0.0 if (_W["yaw_ref"] == "calib" and fr["yaw_cal"]) else None  # gimbals already corrected
+        calibrated = _W["yaw_ref"] in ("calib", "track") and fr["yaw_cal"]
+        known = 0.0 if calibrated else None  # gimbals already corrected
+        if fr["cal_count"] != cal_id:   # new calibration: rebuild the drift tracker's cloud
+            cal_id = fr["cal_count"]
+            tracker.reset()
         if fr["alpha"] == 0.0:
             rect.reset()  # don't smooth stereo estimates with 2D frames (gimbals may be panned or slewing)
-        res = rect.estimate(imgs[0], imgs[1], yaw_deg=known)
+        use_track = calibrated and _W["yaw_ref"] == "track" and fr["alpha"] > 0.0
+        res = rect.estimate(imgs[0], imgs[1], yaw_deg=tracker.yaw_deg if use_track else known)
         el, er = fr["est"]
         Rl_est = cam_rotation(el["yaw"], el["pitch"], el["roll"])
-        conv = auto_convergence(res, K, Rl_est, np.array(el["pos"]), fr["baseline_est"], dem,
-                                known_rel_yaw_deg=known,
-                                inf_margin_px=calib_margin_px(K) if known is not None else 1.0)
+        if use_track:
+            conv = tracker.step(res, Rl_est, np.array(el["pos"]), fr["baseline_est"], fr["t"])
+        else:
+            conv = auto_convergence(res, K, Rl_est, np.array(el["pos"]), fr["baseline_est"], dem,
+                                    known_rel_yaw_deg=known,
+                                    inf_margin_px=calib_margin_px(K) if known is not None else 1.0)
         ml = ground_mask(K, W, H, el["yaw"], el["pitch"], el["roll"], fr["agl_est"], fr["baseline_est"], cfg.comfort)
         mr = ground_mask(K, W, H, er["yaw"], er["pitch"], er["roll"], fr["agl_est"], fr["baseline_est"], cfg.comfort)
         cm = comfort_metrics(K, W, H, ((ps[0], Rs[0]), (ps[1], Rs[1])), rngs, conv.H, conv.shift_px, ml, cfg.comfort)
@@ -251,12 +265,22 @@ def _hud(frame, W, fr, res, conv):
             cv2.putText(frame, s, org, cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
 
 
-def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str = "calib") -> list[dict]:
+def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str = "track") -> list[dict]:
     outdir.mkdir(parents=True, exist_ok=True)
     items = list(enumerate(frames))
     n = max(1, workers)
-    size = max(1, int(np.ceil(len(items) / n)))
-    chunks = [(items[i:i + size], str(outdir)) for i in range(0, len(items), size)]
+    # Keep each calibration's frames in one chunk: the drift tracker (and rectifier smoothing)
+    # carry state from frame to frame, built from the first stereo frame after calibration.
+    groups: list[list] = []
+    for it in items:
+        if not groups or groups[-1][-1][1]["cal_count"] != it[1]["cal_count"]:
+            groups.append([])
+        groups[-1].append(it)
+    groups.sort(key=len, reverse=True)
+    bins: list[list] = [[] for _ in range(min(n, len(groups)))]
+    for g in groups:  # largest first into the emptiest bin
+        min(bins, key=len).extend(g)
+    chunks = [(sorted(b, key=lambda x: x[0]), str(outdir)) for b in bins if b]
     cfg_dict = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
     with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref)) as ex:
         out = [r for chunk in ex.map(_render_chunk, chunks) for r in chunk]
@@ -274,6 +298,7 @@ def summarize_frames(fm: list[dict]) -> dict:
             s[f"{k}_median"] = round(float(np.median(v)), 4)
             s[f"{k}_worst"] = round(float(v.max()), 4)
         s["divergent_frames"] = sum(r["max_divergence_deg"] > 0.1 for r in full)
+        s["conv_methods"] = {m: sum(r["conv_method"] == m for r in full) for m in sorted({r["conv_method"] for r in full})}
     return s
 
 
@@ -300,9 +325,11 @@ def main(argv=None):
     ap.add_argument("--rtk", action="store_true", help="RTK-grade GPS (2 cm) instead of ~1 m")
     ap.add_argument("--wind", type=float, default=None, help="mean wind speed m/s (from the west)")
     ap.add_argument("--baseline-max", type=float, default=None, help="override the maximum baseline, m")
-    ap.add_argument("--yaw-ref", choices=("calib", "dem", "none"), default="calib",
+    ap.add_argument("--yaw-ref", choices=("track", "calib", "dem", "none"), default="track",
                     help="how convergence learns the yaw between the cameras (see module docstring)")
     ap.add_argument("--no-calib", action="store_true", help="skip the in-flight yaw calibration step")
+    ap.add_argument("--compass-drift", type=float, default=None,
+                    help="heading-reference drift sigma, deg (default from SimConfig)")
     ap.add_argument("--sitl", action="store_true", help="fly two ArduPilot SITL instances instead of the built-in sim")
     a = ap.parse_args(argv)
 
@@ -317,6 +344,8 @@ def main(argv=None):
         cfg.sim.wind_mean = (0.0, a.wind, 0.0)
     if a.no_calib:
         cfg.controller.calibrate = False
+    if a.compass_drift is not None:
+        cfg.sim.compass_drift_sigma_deg = a.compass_drift
     if cfg.controller.calibrate and not a.rtk:
         print("warning: yaw calibration needs RTK; with ~1 m GPS the bearing between the drones is "
               "only known to ~2 deg at B = 50 m. Pass --rtk.")

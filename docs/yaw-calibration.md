@@ -142,15 +142,58 @@ moving under 0.5 m/s (`calib_pos_tol_m`, `calib_vel_tol_mps`), with a regression
   frames (gimbals panned or slewing) into the first stereo frame. It now resets whenever
   the view is fully 2D.
 
+## Drift tracker (calibration + image tracking, now the default)
+
+`hyperstereo/drift.py`, `--yaw-ref track`. Calibration fixes the yaw at one moment; the
+tracker holds it there for the rest of the stereo segment:
+
+1. For the first 5 s after a calibration, convergence trusts the calibration. Every
+   frame's matched features are triangulated (disparity → depth, placed in the world with
+   the RTK pose) into a point cloud: a small terrain model built from the stereo pair, no
+   terrain data needed. Using several frames averages out per-frame gimbal jitter, which
+   a single reference frame would lock in.
+2. After that, the cloud plus the current RTK poses predicts every feature's disparity.
+   The weighted median of (observed − predicted) is the yaw that has appeared since
+   calibration, and it's corrected as a rotation. This is the DEM method's estimator,
+   with the cloud as its depth source.
+3. The tracked yaw is fed back into the rectifier, so pitch and roll are fitted with
+   the right yaw. Without this feedback, fitting pitch and roll with yaw held at 0
+   doubled the error the tracker inherits.
+4. When fewer than half the features find a cloud point (the view has moved on), the
+   current frame's points are added to the cloud.
+
+It can't remove the calibration residual: the cloud is built assuming that alignment, so
+the tracker holds it. In a controlled test the inherited error is about 1× the
+reference error, the theoretical floor. Because of that, tracked frames keep the
+calibration's 0.25° infinity margin.
+
+| Flight (built-in sim, rendered, ground truth) | Calibration only | **Calibration + tracker** |
+|---|---|---|
+| Tour, B 50–100 m | worst 0.03°, 0 frames > 0.1° | **worst 0.002°, 0 frames** |
+| B200 (50→200 m) | worst 0.18°, 9 frames > 0.1° | **worst 0°, 0 frames** |
+| 5-min hover at 200 m, drift σ 0.2° | worst 0.074°, 0 frames | **worst 0°, 0 frames** |
+| 5-min hover at 200 m, drift σ 0.5° | worst 0.19°, 3 frames | **worst 0.037°, 0 frames** |
+
+Vertical error is unchanged (worst p95 0.11–0.13° in all cases), and every stereo frame had
+lock. Unmasked uncomfortable parallax also dropped slightly (hover medians 4.4% → 3.1% at
+drift 0.2°), because infinity is placed more accurately. In the 0.5° drift hover the true yaw
+between the cameras wandered up to about 1°, and the tracker followed it. Calibration
+alone survived that only because the feature-based safety cap had distant mountains in
+view.
+
+Not yet exercised: the tracker on SITL flights (it's image-side, so it should be
+independent of the autopilot), and views with few distant features (sky plus nearby
+ground only), where the cloud covers less of the frame.
+
 ## Conclusions
 
 1. **Terrain data is no longer required.** With RTK, a strobe on each drone and a
    repeatable gimbal, calibration matches the DEM method at 50–100 m: 0 divergent frames
    in the tour, worst 0.03°.
-2. **The weak point moves from terrain data to heading drift between calibrations.** At
-   200 m with long stereo segments, drift caused small divergences (up to 0.18°). How
-   much a real gimbal/compass heading reference wanders over a minute is unknown. The
-   0.2° model is a guess, and the result is sensitive to it.
+2. **Heading drift between calibrations is handled by the drift tracker.** Calibration
+   alone allowed small divergences at 200 m (up to 0.18°). With the tracker there are none
+   in any flight, even at 2.5× the guessed drift rate. Real drift rates are still unknown,
+   but the system no longer depends on them being small.
 3. **Hardware requirements:**
    - RTK on both drones (relative position to about 3 cm).
    - Gimbal yaw repeatability between 0° and 90° pan of 0.05° or better. At 0.15°, 25%
@@ -162,11 +205,8 @@ moving under 0.5 m/s (`calib_pos_tol_m`, `calib_vel_tol_mps`), with a regression
 
 ## Next steps
 
-- **Image-based drift tracker (recommended).** Right after calibration the yaw is known,
-  so stereo disparity gives true depth for every matched feature (a self-made "DEM").
-  Distant features' disparity barely changes as the formation moves, so a slow change in
-  their disparity is heading drift and can be corrected continuously. This is the DEM
-  method with the DEM built from the stereo pair itself.
+- **Port the tracker to the real-time path** (companion computer), and test it on views
+  with few distant features.
 - **Measure real drift and gimbal pan repeatability early (Phase 2).** One drone, a
   strobe on a surveyed ground point, repeated sightings at 0° and 90° pan over 10 minutes.
 - **Calibrate on the move.** Waiting for the drones to stop costs 1.3–3.5 s per maneuver on
@@ -181,6 +221,9 @@ moving under 0.5 m/s (`calib_pos_tol_m`, `calib_vel_tol_mps`), with a regression
 python -m hyperstereo.runner scenarios/tour.json --rtk --render --fps 1
 ```
 ```bash
+python -m hyperstereo.runner scenarios/hover200.json --rtk --render --fps 1 --compass-drift 0.5 --yaw-ref calib
+```
+```bash
 python -m hyperstereo.runner scenarios/tour.json --rtk --render --fps 1 --no-calib --yaw-ref dem
 ```
 ```bash
@@ -193,5 +236,8 @@ python -m hyperstereo.runner scenarios/tour.json --sitl --rtk --render --fps 1
 python -m hyperstereo.sweep --yaw-ref calib --baselines 50,100,150,200 --hfovs 60 --width 480 --height 270 --trials 6
 ```
 
-`--yaw-ref` is `calib` (default), `dem` or `none`; `--no-calib` skips the CALIBRATING
-step; the sweep's `--calib-age` sets seconds since calibration.
+`--yaw-ref` is `track` (default: calibration plus drift tracker), `calib`, `dem` or
+`none`; `--no-calib` skips the CALIBRATING step; `--compass-drift` sets the heading drift
+σ; the sweep (static, so no tracking) takes `calib`, `dem` or `none`, and its
+`--calib-age` sets seconds since calibration. A long hover renders on one core, because
+each calibration segment stays on one worker so the tracker keeps its state.

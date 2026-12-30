@@ -14,6 +14,7 @@ stereo pipeline, and comfort metrics scored against ground truth.
 |---|---|
 | `hyperstereo/controller.py` | Virtual-vehicle formation controller and the STEREO / FADING_OUT / TRANSIT / CALIBRATING / SETTLING / FADING_IN state machine, plus assembly, recovery and HOLD failsafe |
 | `hyperstereo/calibration.py` | Yaw calibration by mutual strobe sighting: measurement model and error budget |
+| `hyperstereo/drift.py` | Heading-drift tracker: point cloud from the stereo pair after each calibration keeps yaw locked |
 | `hyperstereo/geometry.py` | Frames (NEU, compass headings) and formation slot math |
 | `hyperstereo/sim.py` | Multirotor + gimbal sim: wind and gusts, GPS drift, compass bias and drift, gimbal bias, lag, jitter and pan error, strobe sightings |
 | `hyperstereo/sitl.py` | Same interface, driving two ArduPilot SITL instances over MAVLink |
@@ -54,8 +55,9 @@ python -m hyperstereo.sweep --baselines 25,50,75,100,150 --hfovs 45,60
 ```
 
 Options: `--rtk` (2 cm GPS; needed for yaw calibration), `--wind 10`, `--seed N`,
-`--width/--height/--hfov`, `--yaw-ref calib|dem|none` (how convergence learns the yaw between
-the cameras; default `calib`, which needs no terrain data), `--no-calib`.
+`--width/--height/--hfov`, `--yaw-ref track|calib|dem|none` (how convergence learns the yaw
+between the cameras; default `track`, calibration plus image-based drift tracking, which needs
+no terrain data), `--no-calib`, `--compass-drift 0.5`.
 
 Outputs go to `out/<scenario>/`: `telemetry.csv` (50 Hz), `events.log` (mode changes),
 `frames.csv` (per-frame stereo metrics), `summary.json` and `sbs.mp4`.
@@ -155,8 +157,11 @@ larger becomes a fade-out / transit / settle maneuver.
    calibration**, with no terrain data. After each maneuver each camera pans 90° to sight the
    other drone's strobe, and the RTK bearing between the drones gives each camera's yaw error,
    which the gimbal then cancels. In the tour that's 0 divergent frames, worst 0.03°, for at
-   most about 1 s extra per maneuver. Heading drift between calibrations is now the limit at
-   200 m. See [`docs/yaw-calibration.md`](docs/yaw-calibration.md). The earlier fix,
+   most about 1 s extra per maneuver. Between calibrations, a **drift tracker** keeps yaw
+   locked from the images: features triangulated right after calibration form a point cloud
+   that predicts later disparities. With it, there were 0 divergent frames in every flight up to
+   200 m, including a 5-minute hover with heavy heading drift. See
+   [`docs/yaw-calibration.md`](docs/yaw-calibration.md). The earlier fix,
    predicting feature distances from a terrain elevation model (DEM), is still available
    (`--yaw-ref dem`).
 3. **Vertical alignment is easy.** Feature-based rotation rectification takes raw

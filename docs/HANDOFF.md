@@ -44,6 +44,7 @@ The project plan has six phases:
 | `hyperstereo/geometry.py` | Frames (NEU metres, compass headings) and formation slot math |
 | `hyperstereo/config.py` | Every tunable value: controller, comfort model, camera, simulator |
 | `hyperstereo/calibration.py` | Yaw calibration by mutual strobe sighting: measurement model and error budget |
+| `hyperstereo/drift.py` | Heading-drift tracker: point cloud from the stereo pair after each calibration keeps yaw locked |
 | `hyperstereo/sim.py` | Built-in multirotor and gimbal sim: wind, gusts, GPS drift, compass bias and drift, gimbal bias, lag, jitter and pan error, strobe sightings |
 | `hyperstereo/sitl.py` | The same backend interface, driving two ArduCopter SITL instances |
 | `hyperstereo/terrain.py` | Procedural landscape and CPU raymarcher (images plus true depth) |
@@ -53,7 +54,7 @@ The project plan has six phases:
 | `hyperstereo/live.py` + `hyperstereo/viewer/` | Real-time viewer: Python server plus a three.js browser page (gamepad or keyboard) |
 | `scenarios/*.json` | `tour`, `fault`, `sitl_short`, `b500`, `b200`, `hover200` |
 | `scripts/start_sitl.sh` | Starts two SITL instances (TCP 5760 for left, 5770 for right) |
-| `tests/` | 26 tests: controller, calibration, stereo pipeline, live server |
+| `tests/` | 28 tests: controller, calibration, drift tracker, stereo pipeline, live server |
 | `docs/eval-baseline-500m.md` | Long-baseline evaluation |
 | `docs/yaw-calibration.md` | Yaw calibration without terrain data: design and results |
 
@@ -94,7 +95,7 @@ How to run everything is in `README.md`.
 
 | Gap | Impact | Fix (see roadmap) |
 |---|---|---|
-| **Heading drift between yaw calibrations** (the terrain-data dependency is gone, R1 done in sim) | At 200 m with ~1 min stereo segments, up to 0.18° divergence in a few frames; real drift rate unknown (model is a guess) | R1b, Phase 2 measurement |
+| Drift tracker runs only in the offline pipeline | Not in the live viewer or a real-time path yet; untested on views with few distant features | Port to companion computer |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
 | Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
 | Ground mask assumes flat ground at height above launch | Hills above the horizon go unmasked; wrong if the site is higher or lower than launch | R2, R3 |
@@ -125,12 +126,15 @@ How to run everything is in `README.md`.
   strobe and cancels each camera's yaw error. It costs at most about 1 s per maneuver.
   - Tour: 0 divergent frames, worst 0.03°, the same as the DEM method.
   - 200 m: up to 0.18° in a few frames, from heading drift late in a long segment.
+    The drift tracker (R1b) removes these.
 
   Details: `docs/yaw-calibration.md`. Backup: dual-antenna GNSS heading (ArduPilot "GPS for yaw").
-- **R1b. Drift tracker from the stereo pair.** Right after calibration the disparity gives
-  true depth, so slow changes in distant features' disparity measure heading drift and
-  can be corrected continuously. This avoids periodic recalibration, which costs 7–15%
-  of stereo time (`calib_interval_s`).
+- **R1b. Drift tracker from the stereo pair. Done in sim** (`hyperstereo/drift.py`,
+  default `--yaw-ref track`). For 5 s after each calibration, features are triangulated
+  into a point cloud. After that, the cloud predicts each feature's disparity, and the
+  offset gives the heading drift. Result: 0 divergent frames in every flight, including a
+  5-minute hover at 2.5× the guessed drift rate (was up to 0.19°). No periodic
+  recalibration is needed.
 - **R2. Mask from the stereo pair's own depth.** Once yaw is known (R1), measure
   disparity directly from the rectified pair (dense stereo matching on a companion
   computer, e.g. a Jetson) and mask where it exceeds the limit. This replaces the

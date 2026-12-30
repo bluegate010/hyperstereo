@@ -3,7 +3,7 @@ import pytest
 
 from hyperstereo.camera import cam_rotation, intrinsics, pixel_rays, project
 from hyperstereo.config import ComfortConfig
-from hyperstereo.geometry import right_vec
+from hyperstereo.geometry import forward_vec, right_vec
 from hyperstereo.stereo import (FeatureRectifier, auto_convergence, calib_margin_px, comfort_metrics, ground_mask,
                                 make_dem_depth_fn)
 from hyperstereo.terrain import Terrain
@@ -83,3 +83,32 @@ def test_calibrated_convergence_needs_no_terrain_data(terrain, B, resid_yaw, dpi
     cm = comfort_metrics(K, W, H, ((pl, Rl), (pr, Rr)), (rl, rr), conv.H, conv.shift_px, m, c)
     assert cm.vert_p95_deg < 0.1
     assert cm.max_divergence_deg < 0.02
+
+
+@pytest.mark.parametrize("B,drift", [(50, 0.3), (200, -0.35)])
+def test_drift_tracker_recovers_heading_drift_after_moving(terrain, B, drift):
+    """Reference cloud from calibrated frames; later the formation has moved 80 m forward
+    and the right camera's heading has wandered. The tracker must measure the drift from the
+    images and the cloud alone (no terrain data) and keep the eyes from diverging."""
+    from hyperstereo.drift import DriftTracker
+    c = ComfortConfig()
+    yaw = 30.0
+    tr = DriftTracker(K)
+    rect = FeatureRectifier(K)
+    # reference window (t < 5 s), then three consecutive frames after the drift so the
+    # rectifier yaw feedback converges
+    for t, fwd, dyaw in ((0.0, 0.0, 0.0), (6.0, 80.0, drift), (6.1, 80.0, drift), (6.2, 80.0, drift)):
+        ctr = np.array([0.0, 0.0, 100.0]) + forward_vec(yaw) * fwd
+        pl, pr = ctr - right_vec(yaw) * B / 2, ctr + right_vec(yaw) * B / 2
+        Rl, Rr = cam_rotation(yaw, -3, 0.1), cam_rotation(yaw + dyaw, -2.7, -0.2)
+        il, rl = terrain.render(pl, Rl, K, W, H)
+        ir, rr = terrain.render(pr, Rr, K, W, H)
+        rect.reset()
+        res = rect.estimate(il, ir, yaw_deg=tr.yaw_deg)
+        conv = tr.step(res, cam_rotation(yaw, -3, 0), pl, B, t)
+    assert conv.method == "tracked"
+    assert conv.yaw_corr_deg == pytest.approx(drift, abs=0.03)
+    m = ground_mask(K, W, H, yaw, -3, 0, 100, B, c)
+    cm = comfort_metrics(K, W, H, ((pl, Rl), (pr, Rr)), (rl, rr), conv.H, conv.shift_px, m, c)
+    assert cm.max_divergence_deg < 0.03
+    assert cm.vert_p95_deg < 0.1
