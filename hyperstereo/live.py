@@ -205,6 +205,7 @@ class LiveSession:
         self.ctrl = FormationController(self.cfg.controller, *self.backend.launch_positions,
                                         heading_deg=self.heading, baseline_m=self.baseline)
         self.rect_err = np.zeros(3)  # residual rectification error, deg (pitch, yaw, roll)
+        self.next_cap = 0.0
         self._view_R = None          # last forward-looking camera rotations (held during calibration)
         self.flags.update(rectify=True, mask=self.default_mask)  # don't let a comparison toggle leak into a new flight
         self.t = 0.0
@@ -263,6 +264,7 @@ class LiveSession:
                 self.events.append("launching...")
                 self.backend.launch()
             states = self.backend.states()
+            self._measure_view(states)
             out = self.ctrl.update(self.t, dt, pilot, states)
             for e in out.events:
                 self.events.append(e.strip())
@@ -277,6 +279,22 @@ class LiveSession:
                     time.sleep(lag)
                 elif lag < -0.5:
                     wall0 = time.monotonic() - self.t  # fell behind; don't try to catch up
+
+    def _measure_view(self, states):
+        """Baseline cap from the view (R4), once a second: disparities the stereo matcher
+        would measure on the current view, from the sim depth sensor."""
+        if not self.cfg.controller.view_cap or self.t < self.next_cap or self.ctrl.mode not in self.ctrl.CAP_MODES:
+            return
+        from .viewcap import ViewSensor, baseline_cap
+        if getattr(self, "sensor", None) is None:
+            c = self.cfg.camera
+            self.sensor = ViewSensor(self.terrain, c.hfov_deg, c.width, c.height)
+        self.next_cap = self.t + 1.0
+        c0, c1 = self.backend.camera_poses()
+        b_est = float(np.linalg.norm(states[0].pos - states[1].pos))
+        disp = self.sensor.disparities(c0.pos, cam_rotation(c0.yaw_deg, c0.pitch_deg, c0.roll_deg), c1.pos)
+        self.ctrl.set_view_cap(baseline_cap(disp, b_est, self.cfg.camera.width, self.cfg.comfort,
+                                            self.cfg.controller.view_cap_masked_frac))
 
     def _publish(self, out, states):
         cfg = self.cfg
@@ -307,6 +325,7 @@ class LiveSession:
             "t": round(self.t, 3),
             "mode": out.mode.value, "alpha": out.stereo_alpha, "mono": out.mono_source,
             "heading": f.heading_deg, "baseline": f.baseline_m, "baseline_target": self.ctrl.baseline_target,
+            "view_cap": out.view_cap_m if math.isfinite(out.view_cap_m) else None,
             "sep": float(np.linalg.norm(pl - pr)), "agl": agl, "view_pitch": self.ctrl.view_pitch,
             "cams": [{"pos": c.pos.tolist(), "R": R.T.flatten().tolist()} for c, R in zip(cams, Rs)],
             "right_rect_R": R_right_rect.T.flatten().tolist(),
@@ -425,6 +444,7 @@ def main(argv=None):
     ap.add_argument("--rtk", action="store_true")
     ap.add_argument("--mask", choices=MASK_MODES, default="stereo",
                     help="initial ground mask (M cycles): stereo = measured from the eye pair, flat = flat ground")
+    ap.add_argument("--no-view-cap", action="store_true", help="don't cap the baseline from the view (R4)")
     ap.add_argument("--mask-check", action="store_true",
                     help="score every live stereo mask against ground truth (GET /maskstats)")
     a = ap.parse_args(argv)
@@ -443,6 +463,8 @@ def main(argv=None):
         # SIM_GPS_NOISE) it would mis-point the gimbals by up to ~2 deg.
         cfg.controller.calibrate = False
         print("note: yaw calibration off without --rtk")
+    if a.no_view_cap:
+        cfg.controller.view_cap = False
     print("generating terrain...")
     T = Terrain.generate()
     session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T, a.mask)

@@ -49,6 +49,7 @@ The project plan has six phases:
 | `hyperstereo/sitl.py` | The same backend interface, driving two ArduCopter SITL instances |
 | `hyperstereo/terrain.py` | Procedural landscape and CPU raymarcher (images plus true depth) |
 | `hyperstereo/stereo.py` | Feature rectifier, convergence, ground mask (from stereo disparity, or flat ground), side-by-side composition, ground-truth comfort metrics |
+| `hyperstereo/viewcap.py` | Baseline cap from the view (R4) and the sim depth sensor that feeds it |
 | `hyperstereo/runner.py` | Runs a scripted scenario, with optional rendered 3D video and scoring |
 | `hyperstereo/sweep.py` | Comfort sweeps across baseline, lens and altitude |
 | `hyperstereo/live.py` + `hyperstereo/viewer/` | Real-time viewer: Python server plus a three.js browser page (gamepad or keyboard) |
@@ -103,7 +104,10 @@ How to run everything is in `README.md`.
 | Stereo mask validated only on rendered terrain | Real video (noise, blur, exposure mismatch, water, moving trees) may match worse; the "textured but unmatched = near" rule needs checking on footage | Phase 2 |
 | Live viewer needs a fast browser for the stereo mask | Masks arrive after one round trip (readback + 37 ms matching). In headless software GL (~6 fps) the round trip was ~1 s and the flat-ground fallback showed 44% of the time | Test on a real GPU; a GPU-side matcher if needed |
 | Viewer falls behind when the browser renders slower than the snapshot rate | Snapshots (50 Hz) queue up and the HUD and controls lag; seen at 3 fps with full-resolution terrain in software GL | Drop stale snapshots; use `?lod=` |
-| Views that are mostly too near stay in stereo | Mask covers nearly the whole frame (e.g. a mountain wall from 40 m) | R4, using `needed_frac` from the mask |
+| Baseline cap fraction (60% of the frame) is a guess | Sets how far the formation narrows near terrain | Headset trials; maybe a pilot setting |
+| View cap measured by a sim depth sensor | On hardware it should come from the stereo mask's disparities; the live viewer doesn't use its masks for the cap yet | Companion computer |
+| Views too near even at the 50 m minimum stay in stereo | Mask covers most of the frame (e.g. a mountain wall from 40 m) | Drop to 2D when the cap would go below the minimum |
+| No terrain following | Flying at a fixed height toward rising ground would hit it; the cap only narrows the stereo | Terrain-following altitude from a rangefinder |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
 | SITL has no gimbal; `GimbalModel` stands in | Real gimbal behaviour unvalidated | Phase 2 |
@@ -152,8 +156,13 @@ How to run everything is in `README.md`.
 - **R3. Height above ground from a downward rangefinder.** Now only matters for the
   flat-ground fallback (sky edges, textureless areas) and for safety; the stereo mask
   doesn't use height.
-- **R4. Baseline cap based on the view.** Limit B to the median measured scene distance
-  divided by 12, so a long baseline can't be selected while looking at a nearby ridge.
+- **R4. Baseline cap based on the view. Done in sim, checked on SITL** (`hyperstereo/viewcap.py`,
+  on by default, `--no-view-cap`). Caps B at the value that leaves at most 60% of the frame
+  beyond the comfort limit, from measured disparities (no terrain data). In stereo it
+  narrows live at 3 m/s; it widens back live at 0.5 m/s to the pilot's target as the view opens
+  up. Ridge flight at 200 m: the worst frame needing the mask fell from 75% to 62%, B went
+  200 → 113 → 200 m with no stereo gap, and divergent frames fell from 10 to 0. Details:
+  `docs/baseline-cap.md`.
 
 ### Pipeline improvements
 

@@ -1,0 +1,14 @@
+{
+  "name": "ridge",
+  "heading_deg": 0,
+  "baseline_m": 200,
+  "duration_s": 900,
+  "events": [
+    {"t": 1,   "cmd": {"start": true}},
+    {"t": 120, "cmd": {"v_forward": 6.0}},
+    {"t": 440, "cmd": {"v_forward": 0.0}},
+    {"t": 500, "cmd": {"v_forward": -6.0}},
+    {"t": 790, "cmd": {"v_forward": 0.0}},
+    {"t": 840, "cmd": {"recover": true}}
+  ]
+}

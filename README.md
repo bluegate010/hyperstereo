@@ -21,6 +21,7 @@ stereo pipeline, and comfort metrics scored against ground truth.
 | `hyperstereo/terrain.py` | Procedural 16 km landscape and CPU raymarcher (images + true depth) |
 | `hyperstereo/stereo.py` | Feature rectifier, convergence (calibrated, DEM or image-only), ground mask (stereo disparity or flat ground), SBS composition, ground-truth comfort metrics |
 | `hyperstereo/runner.py` | Runs a scenario: flight, telemetry, optional SBS video, scoring |
+| `hyperstereo/viewcap.py` | Baseline cap from the view: caps B so at most 60% of the frame is beyond the comfort limit |
 | `hyperstereo/sweep.py` | Comfort sweep across baseline / lens / altitude: SBS stills, ladder video, metrics table |
 | `hyperstereo/live.py` + `viewer/` | Real-time viewer: sim/SITL + controller at 50 Hz, streamed to a three.js page that renders both eyes on the GPU and reads the joystick |
 | `scenarios/*.json` | Timed pilot commands and fault injection |
@@ -152,7 +153,9 @@ criteria alone, and the offline runner remains the way to validate lock.
 
 Velocities (`v_forward`, `v_right`, `v_up`) stay in effect until changed. `rotate_deg`
 (signed, + = clockwise), `baseline_m`, `view_pitch_deg`, `start`, `recover` and `resume`
-each fire once. A baseline change of up to 5 m is flown live in stereo; anything
+each fire once. The baseline is also capped by the view (`docs/baseline-cap.md`): near
+terrain narrows it live, in stereo, and it widens back to the pilot's target as the view
+opens up (`--no-view-cap` to turn off). A baseline change of up to 5 m is flown live in stereo; anything
 larger becomes a fade-out / transit / settle maneuver.
 
 ## Phase 0 findings so far
@@ -205,6 +208,8 @@ See [`docs/eval-baseline-500m.md`](docs/eval-baseline-500m.md) for what changes 
 ## Phase 0 exit checklist
 
 - [x] Formation controller with arc rotation, live and maneuvered baseline changes
+- [x] Baseline cap from the view: ridge flight at 200 m keeps the frame needing the mask
+      at ≤62% (75% uncapped), no stereo gaps; built-in sim and SITL
 - [x] Rotate / settle / lock state machine with fades, HOLD failsafe and resume
 - [x] Assembly and recovery with altitude-separated crossing
 - [x] Stereo pipeline: rectification, divergence-safe convergence, ground mask

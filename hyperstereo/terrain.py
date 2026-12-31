@@ -107,8 +107,10 @@ class Terrain:
 
     # ------------------------------------------------------------------ rendering
     def raymarch(self, o: np.ndarray, d: np.ndarray, t_max: float | None = None,
-                 max_iter: int = 600) -> np.ndarray:
-        """Distance to the first terrain hit along each ray (inf for sky). d: (N, 3) unit."""
+                 max_iter: int = 600, min_step_frac: float = 0.004) -> np.ndarray:
+        """Distance to the first terrain hit along each ray (inf for sky). d: (N, 3) unit.
+        min_step_frac: smallest step as a fraction of the distance so far (larger = faster,
+        may skip thin ridges)."""
         if t_max is None:  # far enough to cross the whole map diagonally
             t_max = 1.5 * self.heights.shape[0] * self.cell
         n = d.shape[0]
@@ -138,7 +140,7 @@ class Terrain:
             keep = ~hit & ~escaped
             idx, gap = idx[keep], gap[keep]
             t_prev[idx] = t[idx]
-            t[idx] += np.maximum(gap * 0.5, 0.5 + t[idx] * 0.004)
+            t[idx] += np.maximum(gap * 0.5, 0.5 + t[idx] * min_step_frac)
         return result
 
     def shade(self, o: np.ndarray, d: np.ndarray, rng_t: np.ndarray) -> np.ndarray:

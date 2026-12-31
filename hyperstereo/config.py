@@ -19,6 +19,16 @@ class ControllerConfig:
     baseline_rate_mps: float = 6.0        # rate of change of B during transit
     live_baseline_rate_mps: float = 0.5   # small B tweaks allowed while in stereo
     live_baseline_max_delta_m: float = 5.0
+    # Baseline cap from the view (R4): the largest B that leaves at most view_cap_masked_frac
+    # of the frame beyond the comfort limit (see viewcap.py). The formation narrows live, in
+    # stereo, when the cap drops below the current baseline, and widens again live (at
+    # live_baseline_rate_mps) up to the pilot's target as the view opens up.
+    view_cap: bool = True
+    view_cap_masked_frac: float = 0.6     # tune in headset trials
+    view_cap_tau_s: float = 1.0           # smoothing when the cap falls
+    view_cap_grow_rate_mps: float = 1.0   # how fast the cap may rise
+    view_cap_shrink_rate_mps: float = 3.0 # live narrowing rate in stereo
+    view_cap_deadband_m: float = 2.0      # don't narrow for less than this
 
     # Stereo fades
     fade_s: float = 0.6

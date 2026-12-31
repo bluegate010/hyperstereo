@@ -94,6 +94,8 @@ class Output:
     yaw_corr_deg: tuple[float, float] = (0.0, 0.0)  # calibrated camera yaw errors (L, R)
     yaw_calibrated: bool = False
     cal_count: int = 0              # increments on each successful calibration
+    view_cap_m: float = float("inf")  # baseline cap from the view (filtered); inf = none
+    baseline_goal_m: float = 0.0    # min(pilot target, view cap): what the formation flies to
 
 
 def _bearing(frm: np.ndarray, to: np.ndarray) -> float:
@@ -135,6 +137,38 @@ class FormationController:
         self.cal_samples: tuple[list[float], list[float]] = ([], [])
         self.last_cal_t = 0.0
         self.cal_count = 0
+        # Baseline cap from the view
+        self.view_cap = float("inf")
+        self._view_cap_meas: float | None = None
+
+    # ------------------------------------------------------------------ view cap
+    # Modes in which the cameras look along the (final) heading, so the measured view is the
+    # one stereo will show. During calibration the gimbals pan to sight each other.
+    CAP_MODES = None  # set below the class (needs Mode members)
+
+    def set_view_cap(self, cap_m: float | None) -> None:
+        """Latest cap measured from the view (viewcap.baseline_cap); None = no measurement."""
+        self._view_cap_meas = cap_m
+
+    def _update_view_cap(self, dt: float) -> None:
+        cfg = self.cfg
+        if not cfg.view_cap:
+            self.view_cap = float("inf")
+            return
+        if self._view_cap_meas is None or self.mode not in self.CAP_MODES:
+            return  # hold the last value
+        # Above twice the maximum baseline the value no longer matters; clip it so it stays readable.
+        c = float(np.clip(self._view_cap_meas, cfg.baseline_min_m, 2.0 * cfg.baseline_max_m))
+        if not np.isfinite(self.view_cap):
+            self.view_cap = c   # first measurement
+        elif c < self.view_cap:
+            self.view_cap += (c - self.view_cap) * min(1.0, dt / cfg.view_cap_tau_s)
+        else:
+            self.view_cap = min(c, self.view_cap + cfg.view_cap_grow_rate_mps * dt)
+
+    def baseline_goal(self) -> float:
+        """The baseline the formation flies to: the pilot's target, capped by the view."""
+        return float(max(self.cfg.baseline_min_m, min(self.baseline_target, self.view_cap)))
 
     # ------------------------------------------------------------------ helpers
     def _set_mode(self, m: Mode, why: str = "") -> None:
@@ -221,7 +255,7 @@ class FormationController:
         if baseline is not None:
             b = float(np.clip(baseline, cfg.baseline_min_m, cfg.baseline_max_m))
             self.baseline_target = b
-            if abs(b - self.formation.baseline_m) > cfg.live_baseline_max_delta_m:
+            if abs(self.baseline_goal() - self.formation.baseline_m) > cfg.live_baseline_max_delta_m:
                 needs_transit = True
         return needs_transit
 
@@ -254,6 +288,7 @@ class FormationController:
 
         if pilot.view_pitch_deg is not None:
             self.view_pitch = float(np.clip(pilot.view_pitch_deg, *cfg.view_pitch_limits_deg))
+        self._update_view_cap(dt)
 
         # ---- safety checks (any airborne mode except HOLD itself)
         if self.mode in AIRBORNE_MODES and self.mode != Mode.HOLD:
@@ -283,7 +318,7 @@ class FormationController:
             self.formation = f = f.moved(
                 center=np.array([*((states[0].pos + states[1].pos) / 2)[:2], f.center[2]]),
                 heading_deg=(f.heading_deg + self.rotate_remaining) % 360.0,
-                baseline_m=self.baseline_target)
+                baseline_m=self.baseline_goal())
             self.rotate_remaining = 0.0
             self._plan_spread(states[0].pos, states[1].pos)
             self.mono_source = "L"
@@ -316,9 +351,16 @@ class FormationController:
 
         # ---- mode-specific behaviour
         if self.mode == Mode.STEREO:
-            # Small baseline tweaks are flown live.
-            f = f.moved(baseline_m=step_toward(f.baseline_m, self.baseline_target,
-                                               cfg.live_baseline_rate_mps * dt))
+            # Small baseline tweaks are flown live. So is narrowing for the view cap: a
+            # narrower baseline only reduces disparity, and the yaw calibration doesn't depend
+            # on it (the drones move along the line between them).
+            goal = self.baseline_goal()
+            if goal < f.baseline_m - cfg.view_cap_deadband_m and self.view_cap < f.baseline_m:
+                f = f.moved(baseline_m=step_toward(f.baseline_m, goal, cfg.view_cap_shrink_rate_mps * dt))
+            elif goal < f.baseline_m and self.view_cap < f.baseline_m:
+                pass  # within the deadband: hold
+            else:
+                f = f.moved(baseline_m=step_toward(f.baseline_m, goal, cfg.live_baseline_rate_mps * dt))
         elif self.mode == Mode.FADING_OUT:
             self.alpha = max(0.0, self.alpha - dt / cfg.fade_s)
             if self.alpha == 0.0:
@@ -332,9 +374,10 @@ class FormationController:
             half = max(f.baseline_m / 2.0, 1.0)
             omega = min(np.degrees(cfg.transit_speed_mps / half), cfg.max_yaw_rate_dps)
             h, self.rotate_remaining = step_heading(f.heading_deg, self.rotate_remaining, omega * dt)
-            b = step_toward(f.baseline_m, self.baseline_target, cfg.baseline_rate_mps * dt)
+            goal = self.baseline_goal()
+            b = step_toward(f.baseline_m, goal, cfg.baseline_rate_mps * dt)
             f = f.moved(heading_deg=h, baseline_m=b)
-            if self.rotate_remaining == 0.0 and b == self.baseline_target:
+            if self.rotate_remaining == 0.0 and b == goal:
                 self._arrived("maneuver complete")
         elif self.mode == Mode.CALIBRATING:
             self._calibrate_step(dt, states)
@@ -378,7 +421,8 @@ class FormationController:
         return Output(*self._setpoints(states), mode=self.mode, stereo_alpha=self.alpha,
                       mono_source=self.mono_source, formation=self.formation, land_now=land_now,
                       events=self._drain_events(), yaw_corr_deg=tuple(float(c) for c in self.yaw_corr),
-                      yaw_calibrated=self.yaw_calibrated, cal_count=self.cal_count)
+                      yaw_calibrated=self.yaw_calibrated, cal_count=self.cal_count,
+                      view_cap_m=self.view_cap, baseline_goal_m=self.baseline_goal())
 
     def _setpoints(self, states) -> tuple[Setpoint, Setpoint]:
         f = self.formation
@@ -407,3 +451,7 @@ class FormationController:
     def _drain_events(self) -> list[str]:
         e, self._events = self._events, []
         return e
+
+
+FormationController.CAP_MODES = frozenset({Mode.TRANSIT, Mode.SETTLING, Mode.FADING_IN, Mode.STEREO,
+                                           Mode.FADING_OUT})

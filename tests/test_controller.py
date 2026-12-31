@@ -223,3 +223,64 @@ def test_calibration_waits_until_drones_are_settled():
         t += 0.02
     assert out.mode == Mode.CALIBRATING and not out.yaw_calibrated
     assert ctrl.cal_samples == ([], [])
+
+
+def make_ctrl_b(b, **kw):
+    ctrl = make_ctrl(**kw)
+    return FormationController(ctrl.cfg, *ctrl.launch, heading_deg=0.0, baseline_m=b)
+
+
+def run_capped(ctrl, cap_fn, seconds, t0, pilot_fn=lambda t: PilotInput()):
+    """Like run_ideal, feeding a view cap measurement each tick."""
+    dt, t, out, log = 0.02, t0, None, []
+    states = (VehicleState(ctrl.formation.slots()[0], np.zeros(3)),
+              VehicleState(ctrl.formation.slots()[1], np.zeros(3)))
+    while t < t0 + seconds:
+        ctrl.set_view_cap(cap_fn(t))
+        out = ctrl.update(t, dt, pilot_fn(t), states)
+        states = perfect_states(out)
+        log.append((t, out.mode, out.formation.baseline_m))
+        t += dt
+    return out, log
+
+
+def test_view_cap_narrows_live_in_stereo_and_widens_back():
+    ctrl = make_ctrl_b(200.0)
+    out, _ = run_capped(ctrl, lambda t: 1e9, 15.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    assert out.mode == Mode.STEREO and ctrl.formation.baseline_m == pytest.approx(200.0)
+    # A nearby ridge comes into view: cap 120 m. Stereo stays on while the formation narrows.
+    out, log = run_capped(ctrl, lambda t: 120.0, 60.0, 15.0)
+    assert all(m == Mode.STEREO for _, m, _ in log)
+    assert abs(ctrl.formation.baseline_m - 120.0) <= ctrl.cfg.view_cap_deadband_m + 0.5
+    # It narrows at the cap rate, not the slow live-tweak rate.
+    t_reach = next(t for t, _, b in log if b < 125.0)
+    assert t_reach - 15.0 < 80.0 / ctrl.cfg.view_cap_shrink_rate_mps + 3.0
+    # Noise within the deadband doesn't make it hunt.
+    b0 = ctrl.formation.baseline_m
+    rng = np.random.default_rng(0)
+    run_capped(ctrl, lambda t: 120.0 + rng.normal(0, 1.0), 20.0, 75.0)
+    assert abs(ctrl.formation.baseline_m - b0) < 1.5
+    # The view opens up again: back to the pilot's 200 m, live and gradually.
+    out, log = run_capped(ctrl, lambda t: 1e9, 400.0, 95.0)
+    assert all(m == Mode.STEREO for _, m, _ in log)
+    assert out.formation.baseline_m == pytest.approx(200.0)
+    assert out.baseline_goal_m == pytest.approx(200.0)
+
+
+def test_view_cap_applies_during_transit_and_ignores_calibration_views():
+    ctrl = make_ctrl_b(50.0)
+    run_ideal(ctrl, lambda t: PilotInput(start=t < 0.05), 15.0)
+    # Pilot asks for 200 m but the view only allows 140 m: the maneuver flies to 140 m.
+    out, log = run_capped(ctrl, lambda t: 140.0 if ctrl.mode != Mode.CALIBRATING else 60.0, 90.0, 15.0,
+                          lambda t: PilotInput(baseline_m=200.0 if t < 15.01 else None))
+    assert ctrl.baseline_target == 200.0
+    assert any(m == Mode.CALIBRATING for _, m, _ in log)   # its (sideways) view is ignored
+    assert out.mode == Mode.STEREO
+    assert ctrl.formation.baseline_m == pytest.approx(140.0, abs=1.0)
+
+
+def test_view_cap_off():
+    ctrl = make_ctrl_b(200.0)
+    ctrl.cfg.view_cap = False
+    run_capped(ctrl, lambda t: 80.0, 30.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    assert ctrl.formation.baseline_m == pytest.approx(200.0)

@@ -77,9 +77,28 @@ class Timeline:
 
 
 # ---------------------------------------------------------------------- pass 1: flight
+VIEW_CAP_PERIOD_S = 1.0
+_TERRAIN = None
+
+
+def _terrain():
+    global _TERRAIN
+    if _TERRAIN is None:
+        from .terrain import Terrain
+        _TERRAIN = Terrain.generate()
+    return _TERRAIN
+
+
 def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
+    from .camera import cam_rotation
     from .sim import SimBackend
+    from .viewcap import ViewSensor, baseline_cap
     backend = backend or SimBackend(cfg.sim)
+    sensor = None
+    if cfg.controller.view_cap:
+        sensor = ViewSensor(_terrain(), cfg.camera.hfov_deg, cfg.camera.width, cfg.camera.height)
+    next_cap = 0.0
+    cap_meas = float("nan")
     ctrl = FormationController(cfg.controller, *backend.launch_positions,
                                heading_deg=scn.heading_deg, baseline_m=scn.baseline_m)
     tl = Timeline(scn.events)
@@ -95,6 +114,15 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
         for fl in faults:
             backend.vehicles["LR".index(fl["vehicle"])].healthy = fl.get("healthy", False)
         states = backend.states()
+        if sensor is not None and t >= next_cap and ctrl.mode in ctrl.CAP_MODES:
+            # What the stereo matcher would measure: disparities of the current (rectified)
+            # view at the current RTK baseline, turned into a cap.
+            next_cap = t + VIEW_CAP_PERIOD_S
+            c0, c1 = backend.camera_poses()
+            b_est = float(np.linalg.norm(states[0].pos - states[1].pos))
+            disp = sensor.disparities(c0.pos, cam_rotation(c0.yaw_deg, c0.pitch_deg, c0.roll_deg), c1.pos)
+            cap_meas = baseline_cap(disp, b_est, cfg.camera.width, cfg.comfort, cfg.controller.view_cap_masked_frac)
+            ctrl.set_view_cap(cap_meas)
         out = ctrl.update(t, dt, pilot, states)
         events += out.events
         backend.step(dt, out.left, out.right)
@@ -114,6 +142,9 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
             "cam_dpitch": round(cams[1].pitch_deg - cams[0].pitch_deg, 3),
             "cam_droll": round(cams[1].roll_deg - cams[0].roll_deg, 3),
             "yaw_cal": int(out.yaw_calibrated),
+            "baseline_goal": round(out.baseline_goal_m, 2),
+            "view_cap": round(out.view_cap_m, 2) if np.isfinite(out.view_cap_m) else "",
+            "view_cap_meas": round(cap_meas, 1) if np.isfinite(cap_meas) else "",
         })
         if frame_fps > 0 and t >= next_frame and out.mode in (FORMATION_MODES | {Mode.HOLD}):
             next_frame = t + 1.0 / frame_fps
@@ -345,6 +376,10 @@ def main(argv=None):
                     help="skip the flight: re-render a flight saved by an earlier --render run "
                          "(<out>/<scenario>/flight.pkl), e.g. to compare --yaw-ref on one SITL flight")
     ap.add_argument("--sitl", action="store_true", help="fly two ArduPilot SITL instances instead of the built-in sim")
+    ap.add_argument("--no-view-cap", action="store_true", help="don't cap the baseline from the view (R4)")
+    ap.add_argument("--view-cap-frac", type=float, default=None,
+                    help="view cap: max fraction of the frame beyond the comfort limit (default 0.6)")
+
     a = ap.parse_args(argv)
 
     cfg = Config()
@@ -358,6 +393,10 @@ def main(argv=None):
         cfg.sim.wind_mean = (0.0, a.wind, 0.0)
     if a.no_calib:
         cfg.controller.calibrate = False
+    if a.no_view_cap:
+        cfg.controller.view_cap = False
+    if a.view_cap_frac is not None:
+        cfg.controller.view_cap_masked_frac = a.view_cap_frac
     if a.compass_drift is not None:
         cfg.sim.compass_drift_sigma_deg = a.compass_drift
     if cfg.controller.calibrate and not a.rtk:

@@ -435,7 +435,7 @@ function hud(s, padOn) {
   const flags = s.flags;
   const health = s.healthy.map((h, i) => `${'LR'[i]}:${h ? 'ok' : 'FAULT'}`).join(' ');
   const html = `<span class="mode">${s.mode}</span>  stereo <span class="bar"><i style="width:${(s.alpha * 100).toFixed(0)}%"></i></span>
-B ${s.baseline.toFixed(0)} m (→${s.baseline_target.toFixed(0)})  sep ${s.sep.toFixed(1)} m
+B ${s.baseline.toFixed(0)} m (→${s.baseline_target.toFixed(0)}${s.view_cap !== null && s.view_cap < s.baseline_target ? `, view cap ${s.view_cap.toFixed(0)}` : ''})  sep ${s.sep.toFixed(1)} m
 hdg ${s.heading.toFixed(0)}°  AGL ${s.agl.toFixed(0)} m  pitch ${s.view_pitch.toFixed(1)}°
 scale ×${(s.baseline / 0.063).toFixed(0)}  ${health}
 rect ${flags.rectify ? 'ON' : 'OFF'}  mask ${maskLabel(flags.mask)}  ${view === 'cross' ? 'CROSS-EYED' : view}  ${padOn ? 'pad' : 'keys'}  ${s.sitl ? 'SITL' : 'sim'}
