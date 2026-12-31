@@ -21,12 +21,12 @@ from .calibration import calibration_residual
 from .camera import cam_rotation, intrinsics
 from .config import ComfortConfig
 from .geometry import right_vec
-from .stereo import FeatureRectifier, auto_convergence, calib_margin_px, comfort_metrics, compose_sbs, ground_mask, make_dem_depth_fn
+from .stereo import FeatureRectifier, auto_convergence, calib_margin_px, stereo_mask, comfort_metrics, compose_sbs, ground_mask, make_dem_depth_fn
 from .terrain import Terrain
 
 
 def render_case(T, dem, B, hfov, agl, yaw, W, H, comfort, rng, center_xy=(0.0, 0.0), mask=True,
-                yaw_ref="calib", calib_age_s=60.0):
+                yaw_ref="calib", calib_age_s=60.0, mask_kind="stereo"):
     K = intrinsics(W, H, hfov)
     ground = float(T.height(*center_xy))
     c = np.array([center_xy[0], center_xy[1], ground + agl])
@@ -50,8 +50,11 @@ def render_case(T, dem, B, hfov, agl, yaw, W, H, comfort, rng, center_xy=(0.0, 0
         conv = auto_convergence(res, K, cam_rotation(yaw, -3, 0), pl + rng.normal(0, 1, 3),
                                 B + rng.normal(0, 1.4), dem if yaw_ref == "dem" else None)
     ml = ground_mask(K, W, H, yaw, -3, 0, agl, B, comfort) if mask else np.zeros((H, W))
+    mr = ml
+    if mask and mask_kind == "stereo":
+        ml, mr, _ = stereo_mask(il, ir, conv.H, conv.shift_px, K, comfort, ml, rect=res)
     cm = comfort_metrics(K, W, H, ((pl, Rl), (pr, Rr)), (rl, rr), conv.H, conv.shift_px, ml, comfort)
-    sbs = compose_sbs(il, ir, conv.H, conv.shift_px, ml, ml, 1.0)
+    sbs = compose_sbs(il, ir, conv.H, conv.shift_px, ml, mr, 1.0)
     img = (np.clip(sbs, 0, 1)[..., ::-1] * 255).astype(np.uint8).copy()
     label = f"B={B:.0f}m  FOV={hfov:.0f}  AGL={agl:.0f}m  scale x{B / comfort.ipd_m:.0f}"
     for eye, dx in ((0, 6), (1, -6)):
@@ -72,6 +75,7 @@ def main(argv=None):
     ap.add_argument("--height", type=int, default=540)
     ap.add_argument("--hold", type=float, default=6.0, help="seconds per setting in the ladder video")
     ap.add_argument("--no-mask", action="store_true")
+    ap.add_argument("--mask", choices=("stereo", "flat"), default="stereo")
     ap.add_argument("--cell", type=float, default=16.0,
                     help="terrain cell size, m (32 doubles the map to 32 km for very long baselines)")
     ap.add_argument("--seed", type=int, default=5)
@@ -93,7 +97,8 @@ def main(argv=None):
     for B, hfov, agl in itertools.product(*(map(float, s.split(",")) for s in (a.baselines, a.hfovs, a.agls))):
         for trial in range(a.trials):
             img, res, conv, cm = render_case(T, dem, B, hfov, agl, a.yaw, a.width, a.height, comfort, rng,
-                                             mask=not a.no_mask, yaw_ref=a.yaw_ref, calib_age_s=a.calib_age)
+                                             mask=not a.no_mask, yaw_ref=a.yaw_ref, calib_age_s=a.calib_age,
+                                             mask_kind=a.mask)
             name = f"sbs_B{B:.0f}_fov{hfov:.0f}_agl{agl:.0f}.png"
             if trial == 0:
                 cv2.imwrite(str(out / name), img)
@@ -103,7 +108,8 @@ def main(argv=None):
                          "inliers": res.inliers, "conv": conv.method, **cm.as_dict(), "comfort_rating": ""})
             print(f"B={B:5.0f} fov={hfov:3.0f} agl={agl:4.0f} #{trial} lock={res.ok} conv={conv.method} "
                   f"vert95={cm.vert_p95_deg:.3f} div={cm.max_divergence_deg:.3f} "
-                  f"cross99={cm.crossed_p99_deg:.2f} viol={cm.violation_frac:.3f} masked={cm.masked_frac:.2f}")
+                  f"cross99={cm.crossed_p99_deg:.2f} viol={cm.violation_frac:.3f} masked={cm.masked_frac:.2f} "
+                  f"missed={cm.missed_frac:.4f} over={cm.overmask_frac:.3f}")
     with open(out / "results.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()

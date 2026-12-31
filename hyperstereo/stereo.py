@@ -244,6 +244,113 @@ def ground_mask(K, width, height, cam_yaw, cam_pitch, cam_roll, agl_m, baseline_
     return np.clip((e_lim - elev) / soft_deg + 0.5, 0.0, 1.0)
 
 
+def stereo_mask(img_l: np.ndarray, img_r: np.ndarray, H: np.ndarray, shift_px: float, K: np.ndarray,
+                comfort: ComfortConfig, fallback: np.ndarray, margin_deg: float = 0.15, grow_px: int = 4,
+                num_disp: int = 96, soft_px: float = 3.0, min_texture: float = 2.0,
+                rect: RectifyResult | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Mask from the stereo pair's own disparity, with no terrain data and no flat-ground
+    assumption.
+
+    The right image is aligned with the final convergence (H), so epipolar lines are
+    horizontal and semi-global matching gives a dense disparity. A pixel is masked where
+    its *displayed* disparity (d - shift) exceeds the comfort limit minus margin_deg.
+    Textured pixels with no valid match, in solid areas, are treated as nearer than the search
+    range and masked. Other pixels with no valid match (low texture such as sky, or the
+    warp's empty border) take the flat-ground mask instead (`fallback`). In the left border,
+    where the full disparity range can't be searched (and in a thin right border), a row is
+    masked if at least 30% of the next 64 measured columns are masked in that row, combined
+    with the fallback.
+
+    Two geometric rules cover what dense matching can't (disparities far beyond its search
+    range when flying low over a rise):
+      * Each column is downward-closed. For a camera above terrain (a heightfield) and
+        little roll, moving down an image column always hits nearer ground, so disparity
+        never decreases. Once a pixel needs masking, everything below it does too. Only a
+        masked run of at least 9 rows starts this, so isolated false matches don't spread.
+      * Sparse feature matches from the rectifier (`rect`) have no disparity range limit.
+        Any whose displayed disparity exceeds the limit seeds the mask.
+
+    Returns (mask_left, mask_right, stats). mask_right is in the aligned right image's
+    coordinates: the left mask moved by the disparity at the mask boundary.
+    """
+    h, w = img_l.shape[:2]
+    rr = cv2.warpPerspective(img_r, H, (w, h), borderMode=cv2.BORDER_CONSTANT)
+    gl = cv2.cvtColor((np.clip(img_l, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    gr = cv2.cvtColor((np.clip(rr, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    bs, mind = 5, -16
+    sgbm = cv2.StereoSGBM_create(minDisparity=mind, numDisparities=num_disp, blockSize=bs,
+                                 P1=8 * bs * bs, P2=32 * bs * bs, disp12MaxDiff=1, uniquenessRatio=10,
+                                 speckleWindowSize=60, speckleRange=2, mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+    disp = sgbm.compute(gl, gr).astype(np.float32) / 16.0
+    # Matching uses horizontal detail only: a smooth vertical gradient (sky) matches falsely.
+    texture = cv2.blur(np.abs(cv2.Sobel(gl.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)), (7, 7)) / 4.0
+    # The aligned right image has empty borders where the warp shifted it: no match there.
+    cover = cv2.warpPerspective(np.ones((h, w), np.uint8), H, (w, h), borderMode=cv2.BORDER_CONSTANT)
+    cover = cv2.erode(cover, np.ones((bs + 4, bs + 4), np.uint8))
+    covered = np.zeros_like(cover, bool)
+    for d in (0, num_disp // 2, num_disp - 1 + mind):      # the match may come from up to num_disp left
+        covered |= shift_h(cover.astype(np.float32), d) > 0.5
+    textured = (texture >= min_texture) & covered
+    valid = (disp >= mind) & textured
+    # Textured ground that still found no match is most likely nearer than the search range
+    # (far terrain matches easily). Treat it as near, but only where it forms solid areas.
+    unmatched = textured & ~(disp >= mind)
+    unmatched = cv2.morphologyEx(unmatched.astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8)) > 0
+    edge = num_disp + mind                              # left border: no full search range
+    redge = 16                                          # SGBM 3-way leaves the right border unmatched
+    valid[:, :edge] = False
+    valid[:, w - redge:] = False
+    unmatched[:, :edge] = False
+    unmatched[:, w - redge:] = False
+    deg_per_px = comfort.display_hfov_deg / w
+    lim_px = (comfort.max_crossed_disparity_deg - margin_deg) / deg_per_px
+    measured = (disp - shift_px) > lim_px
+    flat = fallback > 0.5
+    # Looking up a column of terrain, things only get farther. So an unmatched patch with a
+    # solid run of comfortable (far) matches below it can't be near: it's an occlusion or a
+    # skyline, not out-of-range ground.
+    far = cv2.medianBlur((valid & ~measured).astype(np.uint8) * 255, 5) > 127
+    far_run = cv2.erode(far.astype(np.uint8), np.ones((15, 1), np.uint8), anchor=(0, 0),
+                        borderType=cv2.BORDER_CONSTANT) > 0
+    far_below = np.flipud(np.maximum.accumulate(np.flipud(far_run), axis=0))
+    unmatched &= ~far_below
+    hard = np.where(valid, measured, flat | unmatched)
+    # Image edges: a row is masked if it is masked anywhere in the next `win` measured columns
+    # (the boundary can climb toward the edge), combined with the flat-ground mask.
+    win = 64
+    hard = (cv2.medianBlur(hard.astype(np.uint8) * 255, 5) > 127)   # remove matching speckle
+    hard[:, :edge] = (hard[:, edge:edge + win].mean(axis=1, keepdims=True) >= 0.3) | flat[:, :edge]
+    hard[:, w - redge:] |= hard[:, w - redge - win:w - redge].mean(axis=1, keepdims=True) >= 0.3
+    n_feat = 0
+    if rect is not None and len(rect.pts_l):
+        extra = H @ np.linalg.inv(rect.H)
+        pr = cv2.perspectiveTransform(rect.pts_r_rect[None], extra)[0]
+        fd = rect.pts_l[:, 0] - pr[:, 0] - shift_px
+        sel = fd > lim_px
+        n_feat = int(sel.sum())
+        for x, y in rect.pts_l[sel]:
+            xi, yi = int(round(x)), int(round(y))
+            hard[max(0, yi - 2):yi + 9, max(0, xi - 6):xi + 7] = True   # downward is implied anyway
+    # Downward-closed columns, seeded only by masked runs at least `run` rows tall so a
+    # stray false match can't mask everything below it.
+    run = 9
+    seed = cv2.erode(hard.astype(np.uint8), np.ones((run, 1), np.uint8), anchor=(0, 0),
+                     borderType=cv2.BORDER_REPLICATE) > 0
+    hard = hard | np.maximum.accumulate(seed, axis=0)
+    hard = hard.astype(np.uint8)
+    if grow_px > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow_px + 1, 2 * grow_px + 1))
+        hard = cv2.dilate(hard.astype(np.uint8), k) > 0
+    m = hard.astype(np.float32)
+    if soft_px > 0:
+        m = cv2.GaussianBlur(m, (0, 0), soft_px)
+    mr = shift_h(m, -(lim_px + shift_px))
+    stats = {"valid_frac": float(valid.mean()), "fallback_frac": float((~valid & (fallback > 0.5)).mean()),
+             "unmatched_frac": float(unmatched.mean()),
+             "near_features": n_feat}
+    return m, mr, stats
+
+
 def apply_mask(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
     blur = cv2.GaussianBlur(img, (0, 0), 6)
     gray = blur.mean(axis=2, keepdims=True)
@@ -280,6 +387,9 @@ class ComfortMetrics:
     violation_frac: float            # unmasked pixels exceeding the crossed-disparity limit
     masked_frac: float
     raw_vert_p95_deg: float          # before rectification, for reference
+    needed_frac: float = 0.0         # oracle: pixels whose true displayed disparity exceeds the limit
+    overmask_frac: float = 0.0       # masked but comfortable (wasted view), fraction of the frame
+    missed_frac: float = 0.0         # needed but not masked, fraction of the frame
 
     def as_dict(self):
         return {k: round(float(v), 4) for k, v in self.__dict__.items()}
@@ -317,6 +427,7 @@ def comfort_metrics(K, width, height, poses, ranges, H, shift_px, mask_l, comfor
     visible = m < 0.5
     lim = comfort.max_crossed_disparity_deg
     vis_dx = dxd[visible] if visible.any() else np.array([0.0])
+    needed = dxd > lim
     return ComfortMetrics(
         vert_p95_deg=float(np.percentile(dyd[visible], 95)) if visible.any() else 0.0,
         divergent_frac=float((vis_dx < -0.05).mean()),
@@ -325,4 +436,7 @@ def comfort_metrics(K, width, height, poses, ranges, H, shift_px, mask_l, comfor
         violation_frac=float((vis_dx > lim).mean()),
         masked_frac=float(1 - visible.mean()),
         raw_vert_p95_deg=float(np.percentile(np.abs(raw_dy) * deg_per_px, 95)),
+        needed_frac=float(needed.mean()),
+        overmask_frac=float((~visible & ~needed).mean()),
+        missed_frac=float((visible & needed).mean()),
     )

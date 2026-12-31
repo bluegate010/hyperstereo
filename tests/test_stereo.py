@@ -112,3 +112,30 @@ def test_drift_tracker_recovers_heading_drift_after_moving(terrain, B, drift):
     cm = comfort_metrics(K, W, H, ((pl, Rl), (pr, Rr)), (rl, rr), conv.H, conv.shift_px, m, c)
     assert cm.max_divergence_deg < 0.03
     assert cm.vert_p95_deg < 0.1
+
+
+def test_stereo_mask_catches_what_flat_ground_misses(terrain):
+    """At B = 200 m the terrain rises above the flat-ground assumption. The mask measured from
+    the stereo pair must cover (nearly) all uncomfortable pixels without masking the sky."""
+    from hyperstereo.stereo import stereo_mask
+    c = ComfortConfig()
+    yaw, B = 180.0, 200
+    ctr = np.array([0.0, 0.0, terrain.height(0, 0) + 100.0])
+    pl, pr = ctr - right_vec(yaw) * B / 2, ctr + right_vec(yaw) * B / 2
+    Rl, Rr = cam_rotation(yaw, -3, 0.2), cam_rotation(yaw, -3.3, -0.1)
+    il, rl = terrain.render(pl, Rl, K, W, H)
+    ir, rr = terrain.render(pr, Rr, K, W, H)
+    res = FeatureRectifier(K).estimate(il, ir, yaw_deg=0.0)
+    conv = auto_convergence(res, K, cam_rotation(yaw, -3, 0), pl, B, None, known_rel_yaw_deg=0.0,
+                            inf_margin_px=calib_margin_px(K))
+    flat = ground_mask(K, W, H, yaw, -3, 0, 100, B, c)
+    sm, smr, _ = stereo_mask(il, ir, conv.H, conv.shift_px, K, c, flat, rect=res)
+    poses = ((pl, Rl), (pr, Rr))
+    cf = comfort_metrics(K, W, H, poses, (rl, rr), conv.H, conv.shift_px, flat, c)
+    cs = comfort_metrics(K, W, H, poses, (rl, rr), conv.H, conv.shift_px, sm, c)
+    assert cf.missed_frac > 0.02
+    assert cs.missed_frac < 0.003
+    assert cs.overmask_frac < 0.06
+    sky = ~np.isfinite(rl)
+    assert sm[sky].max() < 0.5
+    assert smr.shape == sm.shape

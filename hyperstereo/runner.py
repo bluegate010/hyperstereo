@@ -188,13 +188,14 @@ def summarize_flight(rows: list[dict], events: list[str], cfg: Config) -> dict:
 _W: dict = {}
 
 
-def _worker_init(cfg_dict, yaw_ref="track", track_ref_s=2.0):
+def _worker_init(cfg_dict, yaw_ref="track", track_ref_s=2.0, mask="stereo"):
     from .camera import intrinsics
     from .stereo import FeatureRectifier, make_dem_depth_fn
     from .terrain import Terrain
     cfg = Config(**{k: v for k, v in cfg_dict.items()})
     _W["cfg"] = cfg
     _W["yaw_ref"] = yaw_ref
+    _W["mask"] = mask
     _W["T"] = Terrain.generate()
     _W["K"] = intrinsics(cfg.camera.width, cfg.camera.height, cfg.camera.hfov_deg)
     _W["dem"] = make_dem_depth_fn(_W["T"]) if yaw_ref == "dem" else None
@@ -207,7 +208,7 @@ def _render_chunk(args):
     import cv2
 
     from .camera import cam_rotation
-    from .stereo import auto_convergence, calib_margin_px, comfort_metrics, compose_sbs, ground_mask
+    from .stereo import auto_convergence, calib_margin_px, comfort_metrics, compose_sbs, ground_mask, stereo_mask
     chunk, outdir = args
     cfg, T, K, dem, rect = _W["cfg"], _W["T"], _W["K"], _W["dem"], _W["rect"]
     W, H = cfg.camera.width, cfg.camera.height
@@ -241,6 +242,9 @@ def _render_chunk(args):
                                     inf_margin_px=calib_margin_px(K) if known is not None else 1.0)
         ml = ground_mask(K, W, H, el["yaw"], el["pitch"], el["roll"], fr["agl_est"], fr["baseline_est"], cfg.comfort)
         mr = ground_mask(K, W, H, er["yaw"], er["pitch"], er["roll"], fr["agl_est"], fr["baseline_est"], cfg.comfort)
+        mstats = {}
+        if _W["mask"] == "stereo" and fr["alpha"] > 0.0:
+            ml, mr, mstats = stereo_mask(imgs[0], imgs[1], conv.H, conv.shift_px, K, cfg.comfort, ml, rect=res)
         cm = comfort_metrics(K, W, H, ((ps[0], Rs[0]), (ps[1], Rs[1])), rngs, conv.H, conv.shift_px, ml, cfg.comfort)
         sbs = compose_sbs(imgs[0], imgs[1], conv.H, conv.shift_px, ml, mr, fr["alpha"], fr["mono"])
         frame = (np.clip(sbs, 0, 1)[..., ::-1] * 255).astype(np.uint8).copy()
@@ -249,6 +253,7 @@ def _render_chunk(args):
         results.append({"idx": idx, "t": round(fr["t"], 2), "mode": fr["mode"], "alpha": round(fr["alpha"], 3),
                         "lock": bool(res.ok), "inliers": res.inliers, "resid_px": round(res.resid_vert_px, 3),
                         "conv_method": conv.method, "yaw_corr_deg": round(conv.yaw_corr_deg, 3),
+                        "mask_valid_frac": round(mstats.get("valid_frac", float("nan")), 3),
                         **cm.as_dict()})
     return results
 
@@ -266,7 +271,7 @@ def _hud(frame, W, fr, res, conv):
 
 
 def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str = "track",
-                  track_ref_s: float = 2.0) -> list[dict]:
+                  track_ref_s: float = 2.0, mask: str = "stereo") -> list[dict]:
     outdir.mkdir(parents=True, exist_ok=True)
     items = list(enumerate(frames))
     n = max(1, workers)
@@ -283,7 +288,7 @@ def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str 
         min(bins, key=len).extend(g)
     chunks = [(sorted(b, key=lambda x: x[0]), str(outdir)) for b in bins if b]
     cfg_dict = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
-    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref, track_ref_s)) as ex:
+    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref, track_ref_s, mask)) as ex:
         out = [r for chunk in ex.map(_render_chunk, chunks) for r in chunk]
     return sorted(out, key=lambda r: r["idx"])
 
@@ -294,7 +299,8 @@ def summarize_frames(fm: list[dict]) -> dict:
     s = {"frames": len(fm), "stereo_frames": len(full),
          "stereo_frames_without_lock": sum(not r["lock"] for r in shown)}
     if full:
-        for k in ("vert_p95_deg", "max_divergence_deg", "crossed_p99_deg", "violation_frac", "masked_frac"):
+        for k in ("vert_p95_deg", "max_divergence_deg", "crossed_p99_deg", "violation_frac", "masked_frac",
+                  "needed_frac", "missed_frac", "overmask_frac"):
             v = np.array([r[k] for r in full])
             s[f"{k}_median"] = round(float(np.median(v)), 4)
             s[f"{k}_worst"] = round(float(v.max()), 4)
@@ -329,6 +335,8 @@ def main(argv=None):
     ap.add_argument("--yaw-ref", choices=("track", "calib", "dem", "none"), default="track",
                     help="how convergence learns the yaw between the cameras (see module docstring)")
     ap.add_argument("--no-calib", action="store_true", help="skip the in-flight yaw calibration step")
+    ap.add_argument("--mask", choices=("stereo", "flat"), default="stereo",
+                    help="stereo: mask from the pair's own disparity; flat: flat ground at height above launch")
     ap.add_argument("--track-ref", type=float, default=2.0,
                     help="drift tracker: seconds after calibration used to build the reference cloud")
     ap.add_argument("--compass-drift", type=float, default=None,
@@ -377,7 +385,7 @@ def main(argv=None):
         w.writeheader()
         w.writerows(rows)
     (out / "events.log").write_text("\n".join(events) + "\n")
-    summary = {"scenario": scn.name, "yaw_ref": a.yaw_ref, "calibrate": cfg.controller.calibrate,
+    summary = {"scenario": scn.name, "yaw_ref": a.yaw_ref, "mask": a.mask, "calibrate": cfg.controller.calibrate,
                "rtk": a.rtk, "flight": summarize_flight(rows, events, cfg)}
     print("\n".join(events))
 
@@ -385,7 +393,7 @@ def main(argv=None):
         fdir = out / "frames"
         if fdir.exists():
             shutil.rmtree(fdir)
-        fm = render_frames(frames, cfg, fdir, a.workers, a.yaw_ref, a.track_ref)
+        fm = render_frames(frames, cfg, fdir, a.workers, a.yaw_ref, a.track_ref, a.mask)
         with open(out / "frames.csv", "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=list(fm[0]))
             w.writeheader()

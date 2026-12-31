@@ -48,7 +48,7 @@ The project plan has six phases:
 | `hyperstereo/sim.py` | Built-in multirotor and gimbal sim: wind, gusts, GPS drift, compass bias and drift, gimbal bias, lag, jitter and pan error, strobe sightings |
 | `hyperstereo/sitl.py` | The same backend interface, driving two ArduCopter SITL instances |
 | `hyperstereo/terrain.py` | Procedural landscape and CPU raymarcher (images plus true depth) |
-| `hyperstereo/stereo.py` | Feature rectifier, convergence, ground mask, side-by-side composition, ground-truth comfort metrics |
+| `hyperstereo/stereo.py` | Feature rectifier, convergence, ground mask (from stereo disparity, or flat ground), side-by-side composition, ground-truth comfort metrics |
 | `hyperstereo/runner.py` | Runs a scripted scenario, with optional rendered 3D video and scoring |
 | `hyperstereo/sweep.py` | Comfort sweeps across baseline, lens and altitude |
 | `hyperstereo/live.py` + `hyperstereo/viewer/` | Real-time viewer: Python server plus a three.js browser page (gamepad or keyboard) |
@@ -88,8 +88,10 @@ How to run everything is in `README.md`.
    masked, which is 30–50% of the frame at 50–100 m.
 4. **Real ArduCopter is slower than the sim.** Assembly takes 65–95 s; a 180° rotation
    at 100 m leaves a 34 s gap with no stereo.
-5. **At 200 m the pipeline is marginal:** up to 9% unmasked uncomfortable parallax and up
-   to 0.28° divergence. At 500 m it fails (`docs/eval-baseline-500m.md`).
+5. **At 200 m the pipeline was marginal:** up to 9% unmasked uncomfortable parallax and up
+   to 0.28° divergence. The drift tracker (R1b) and the stereo mask (R2) now bring this to
+   0.07% unmasked and 0 divergent frames in sim and on SITL, except under very fast heading
+   drift. At 500 m it fails (`docs/eval-baseline-500m.md`).
 
 ## 4. Known gaps and caveats
 
@@ -98,7 +100,9 @@ How to run everything is in `README.md`.
 | Drift tracker runs only in the offline pipeline | Not in the live viewer or a real-time path yet; untested on views with few distant features | Port to companion computer |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
 | Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
-| Ground mask assumes flat ground at height above launch | Hills above the horizon go unmasked; wrong if the site is higher or lower than launch | R2, R3 |
+| Stereo mask validated only on rendered terrain | Real video (noise, blur, exposure mismatch, water, moving trees) may match worse; the "textured but unmatched = near" rule needs checking on footage | Phase 2 |
+| Live viewer still uses the flat-ground mask | Hills above the horizon go unmasked in the interactive viewer only | Port matching into the viewer loop |
+| Views that are mostly too near stay in stereo | Mask covers nearly the whole frame (e.g. a mountain wall from 40 m) | R4, using `needed_frac` from the mask |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
 | SITL has no gimbal; `GimbalModel` stands in | Real gimbal behaviour unvalidated | Phase 2 |
@@ -137,12 +141,16 @@ How to run everything is in `README.md`.
   rate: 3 of 244 frames over 0.1° (worst 0.13°), against 39 (worst 0.60°) with calibration
   alone, on the same flight. What's left is the calibration residual plus drift during the
   2 s reference window. No periodic recalibration is needed.
-- **R2. Mask from the stereo pair's own depth.** Once yaw is known (R1), measure
-  disparity directly from the rectified pair (dense stereo matching on a companion
-  computer, e.g. a Jetson) and mask where it exceeds the limit. This replaces the
-  flat-ground mask and the proposed DEM mask.
-- **R3. Height above ground from a downward rangefinder.** Replaces the "same height as
-  launch" assumption in the mask.
+- **R2. Mask from the stereo pair's own depth. Done in sim, checked on SITL flights**
+  (`stereo_mask`, default `--mask stereo`). Dense SGBM matching on the aligned pair, plus
+  rules for unmatched ground, image edges and downward-closed columns. Unmasked
+  uncomfortable pixels: worst 0.07% of the frame on SITL flights (flat-ground mask 2.3%);
+  ≤0.9% with the terrain 60 m above or 18 m below launch (flat-ground mask up to 52%). Costs
+  about 3.5% of the frame in extra dimming, and 18.5 ms per 480×270 frame on one CPU core.
+  Details: `docs/ground-mask.md`. On hardware: the Jetson's stereo engine.
+- **R3. Height above ground from a downward rangefinder.** Now only matters for the
+  flat-ground fallback (sky edges, textureless areas) and for safety; the stereo mask
+  doesn't use height.
 - **R4. Baseline cap based on the view.** Limit B to the median measured scene distance
   divided by 12, so a long baseline can't be selected while looking at a nearby ridge.
 

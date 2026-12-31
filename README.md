@@ -19,7 +19,7 @@ stereo pipeline, and comfort metrics scored against ground truth.
 | `hyperstereo/sim.py` | Multirotor + gimbal sim: wind and gusts, GPS drift, compass bias and drift, gimbal bias, lag, jitter and pan error, strobe sightings |
 | `hyperstereo/sitl.py` | Same interface, driving two ArduPilot SITL instances over MAVLink |
 | `hyperstereo/terrain.py` | Procedural 16 km landscape and CPU raymarcher (images + true depth) |
-| `hyperstereo/stereo.py` | Feature rectifier, convergence (calibrated, DEM or image-only), ground mask, SBS composition, ground-truth comfort metrics |
+| `hyperstereo/stereo.py` | Feature rectifier, convergence (calibrated, DEM or image-only), ground mask (stereo disparity or flat ground), SBS composition, ground-truth comfort metrics |
 | `hyperstereo/runner.py` | Runs a scenario: flight, telemetry, optional SBS video, scoring |
 | `hyperstereo/sweep.py` | Comfort sweep across baseline / lens / altitude: SBS stills, ladder video, metrics table |
 | `hyperstereo/live.py` + `viewer/` | Real-time viewer: sim/SITL + controller at 50 Hz, streamed to a three.js page that renders both eyes on the GPU and reads the joystick |
@@ -57,7 +57,7 @@ python -m hyperstereo.sweep --baselines 25,50,75,100,150 --hfovs 45,60
 Options: `--rtk` (2 cm GPS; needed for yaw calibration), `--wind 10`, `--seed N`,
 `--width/--height/--hfov`, `--yaw-ref track|calib|dem|none` (how convergence learns the yaw
 between the cameras; default `track`, calibration plus image-based drift tracking, which needs
-no terrain data), `--no-calib`, `--compass-drift 0.5`, `--track-ref 2` (drift tracker reference
+no terrain data), `--no-calib`, `--compass-drift 0.5`, `--mask stereo|flat`, `--track-ref 2` (drift tracker reference
 window, s). Every `--render` run saves `flight.pkl`; `--replay <out>/<scenario>/flight.pkl`
 re-renders that exact flight (with a different `--out`), e.g. to compare `--yaw-ref` options on
 one SITL flight.
@@ -173,7 +173,10 @@ larger becomes a fade-out / transit / settle maneuver.
    camera pitched 3° down, everything nearer than about 16·B (for the default headset
    comfort model) has to be masked. That's **30–50% of the frame at B = 50–100 m**.
    Possible responses: fly as high as allowed (120 m), pitch the camera level or slightly
-   up, or accept a letterboxed stereo window. Headset trials should decide.
+   up, or accept a letterboxed stereo window. Headset trials should decide. The mask is
+   now measured from the stereo pair itself (`--mask stereo`, the default), so it follows
+   hills and valleys without terrain data: unmasked uncomfortable pixels went from up to
+   2.3% to under 0.1% of the frame on SITL flights. See `docs/ground-mask.md`.
 5. **The cameras must look perpendicular to the baseline before stereo is allowed.**
    The sim caught a bug where resuming after a fault mid-rotation left the gimbals at
    the new heading and the drones on the old baseline, giving 1.9° of raw vertical
@@ -197,6 +200,9 @@ See [`docs/eval-baseline-500m.md`](docs/eval-baseline-500m.md) for what changes 
 - [x] Rotate / settle / lock state machine with fades, HOLD failsafe and resume
 - [x] Assembly and recovery with altitude-separated crossing
 - [x] Stereo pipeline: rectification, divergence-safe convergence, ground mask
+- [x] Ground mask from stereo disparity (no terrain data, no height above ground):
+      SITL flights worst 0.07% unmasked uncomfortable pixels (offline pipeline; the live
+      viewer still uses the flat-ground mask)
 - [x] Yaw reference without terrain data: mutual-sighting calibration. Built-in sim and
       SITL (`--sitl --rtk`): tour 0 divergent frames, worst 0.025°; fault scenario
       recalibrates after resume.
