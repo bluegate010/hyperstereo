@@ -50,3 +50,43 @@ def test_live_session_launches_and_streams_snapshots(terrain):
     finally:
         s.stop.set()
         th.join(timeout=2)
+
+
+def test_mask_worker_round_trip(terrain):
+    """Frames packed like the browser's readback (gray, rows bottom-up, already rectified)
+    come back as two eye masks that cover the uncomfortable near ground but not the sky."""
+    from hyperstereo.camera import cam_rotation, intrinsics
+    from hyperstereo.geometry import right_vec
+    from hyperstereo.live import MaskWorker, pack, unpack
+    from hyperstereo.stereo import to_gray, true_disparity
+
+    cfg = Config()
+    s = LiveSession(cfg, sitl=False, heading=0.0, baseline=200.0, terrain=terrain)
+    s.mask_ctx = (100.0, 200.0)
+    w, h, hfov, yaw, B = 480, 270, 60.0, 180.0, 200.0
+    K = intrinsics(w, h, hfov)
+    ctr = np.array([0.0, 0.0, terrain.height(0, 0) + 100.0])
+    pl, pr = ctr - right_vec(yaw) * B / 2, ctr + right_vec(yaw) * B / 2
+    R = cam_rotation(yaw, -3, 0)
+    il, rl = terrain.render(pl, R, K, w, h)
+    ir, _ = terrain.render(pr, R, K, w, h)
+    hdr = {"id": 7, "w": w, "h": h, "hfov": hfov, "shift_ndc": [0.0, 0.0],
+           "posL": pl.tolist(), "posR": pr.tolist(), "RL": R.T.tolist(), "RR": R.T.tolist()}
+    mw = MaskWorker(s, check=True)
+    reply, job = mw.compute(pack(hdr, np.flipud(to_gray(il)), np.flipud(to_gray(ir))))
+    rh, body = unpack(reply)
+    assert rh["id"] == 7 and len(body) == 2 * w * h
+    ml = np.flipud(np.frombuffer(body[:w * h], np.uint8).reshape(h, w)) / 255.0
+    dx, _, _ = true_disparity(K, w, h, pl, R, pr, R, rl, np.eye(3), 0.0, step=1)
+    need = dx > cfg.comfort.max_crossed_disparity_deg / (cfg.comfort.display_hfov_deg / w)
+    assert (need & (ml < 0.5)).mean() < 0.005
+    assert (~need & (ml >= 0.5)).mean() < 0.08
+    assert ml[~np.isfinite(rl)].max() < 0.5
+    mw.score(job)
+    summ = mw.summary()
+    assert summ["checked"] == 1 and summ["missed"]["worst"] < 0.005
+    assert summ["missed_flat"]["worst"] > summ["missed"]["worst"]
+    # M cycles stereo -> flat -> off -> stereo
+    for want in ("flat", "off", "stereo"):
+        s.handle({"type": "toggle", "flag": "mask"})
+        assert s.flags["mask"] == want

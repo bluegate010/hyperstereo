@@ -15,8 +15,17 @@ camera poses and sends pilot input back.
 Stereo correction runs in the browser as rotation-only rectification: the right eye
 is rendered with the left camera's orientation, plus a small residual error
 matching what the feature/DEM pipeline achieved offline (about 0.03 deg). Toggle it off
-(T) to see the raw, misaligned pair. The ground mask uses the same comfort
-model as the offline pipeline.
+(T) to see the raw, misaligned pair.
+
+Ground mask (M cycles stereo / flat / off). In stereo mode it's measured like the
+offline pipeline and like a companion computer would: about 10 times a second the
+browser renders a small copy of both eyes, reads the pixels back and sends them over the
+WebSocket. The server runs `stereo_mask` (dense matching on the pair) and returns both
+eye masks. The compositor applies them, re-projected by the camera rotation since
+capture so the mask doesn't lag behind pitch changes. Whenever no recent mask is
+available it falls back to the flat-ground mask (dims everything below the elevation
+where flat ground at the current height would be too near). `--mask-check` also scores
+every live mask against ground truth: GET /maskstats.
 """
 from __future__ import annotations
 
@@ -24,6 +33,7 @@ import argparse
 import asyncio
 import json
 import math
+import struct
 import threading
 import time
 from collections import deque
@@ -32,10 +42,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .camera import cam_rotation
+from .camera import cam_rotation, intrinsics, project
 from .config import Config
 from .controller import FormationController, Mode, PilotInput
-from .stereo import small_rotation
+from .stereo import RectifyResult, ground_mask_R, small_rotation, stereo_mask
 from .terrain import Terrain
 
 VIEWER_DIR = Path(__file__).parent / "viewer"
@@ -43,15 +53,136 @@ MAX_SPEED = 6.0      # m/s, full stick
 MAX_CLIMB = 2.0      # m/s
 PITCH_RATE = 10.0    # deg/s, full trigger
 ONE_SHOT = {"rotate_deg", "baseline_delta", "start", "recover", "resume"}
+MASK_MODES = ("stereo", "flat", "off")
+MAX_MASK_PIXELS = 960 * 540
+
+
+def pack(header: dict, *arrays: np.ndarray) -> bytes:
+    """Binary WebSocket message: uint32 header length, JSON header, then raw uint8 arrays."""
+    h = json.dumps(header).encode()
+    return struct.pack("<I", len(h)) + h + b"".join(a.astype(np.uint8).tobytes() for a in arrays)
+
+
+def unpack(data: bytes) -> tuple[dict, memoryview]:
+    n = struct.unpack_from("<I", data)[0]
+    return json.loads(bytes(data[4:4 + n])), memoryview(data)[4 + n:]
+
+
+class MaskWorker:
+    """Runs the stereo ground mask on frames read back from the browser.
+
+    Frames arrive as 8-bit gray, rows bottom-up (WebGL readback order), already rectified
+    and converged by the renderer, so the displayed disparity is the image disparity
+    (H = identity, shift 0). Masks go back in the same row order.
+    """
+
+    def __init__(self, session: "LiveSession", check: bool):
+        self.session, self.check = session, check
+        self.lock = threading.Lock()
+        self.check_lock = threading.Lock()
+        self.orb = cv2.ORB_create(nfeatures=400, fastThreshold=10)
+        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        self.stats = {"frames": 0, "ms": [], "checked": 0, "missed": [], "over": [], "needed": [],
+                      "masked": [], "missed_flat": [], "over_flat": []}
+
+    def compute(self, data: bytes) -> tuple[bytes, dict | None]:
+        hdr, body = unpack(data)
+        w, h = int(hdr["w"]), int(hdr["h"])
+        if not (16 <= w and 16 <= h and w * h <= MAX_MASK_PIXELS) or len(body) != 2 * w * h:
+            raise ValueError("bad mask frame")
+        t0 = time.perf_counter()
+        gl = np.flipud(np.frombuffer(body[:w * h], np.uint8).reshape(h, w))
+        gr = np.flipud(np.frombuffer(body[w * h:], np.uint8).reshape(h, w))
+        K = intrinsics(w, h, float(hdr["hfov"]))
+        RL = np.array(hdr["RL"], float).T
+        with self.session.lock:
+            agl, b = self.session.mask_ctx
+        cfg = self.session.cfg
+        flat = ground_mask_R(K, w, h, RL, agl, b, cfg.comfort)
+        with self.lock:
+            ml, mr, st = stereo_mask(gl, gr, np.eye(3), 0.0, K, cfg.comfort, flat, rect=self._features(gl, gr))
+        ms = (time.perf_counter() - t0) * 1000
+        self.stats["frames"] += 1
+        self.stats["ms"].append(ms)
+        reply = pack({"id": hdr["id"], "w": w, "h": h, "ms": round(ms, 1),
+                      "valid": round(st["valid_frac"], 3)},
+                     np.flipud(np.clip(ml * 255, 0, 255)), np.flipud(np.clip(mr * 255, 0, 255)))
+        job = (hdr, K, ml, flat) if self.check else None
+        return reply, job
+
+    def _features(self, gl, gr) -> RectifyResult:
+        """Sparse matches to seed the mask where disparity is beyond the dense search range.
+        The rendered pair is already rectified, so a match is kept if its rows agree."""
+        kl, dl = self.orb.detectAndCompute(gl, None)
+        kr, dr = self.orb.detectAndCompute(gr, None)
+        pl = pr = np.zeros((0, 2))
+        if dl is not None and dr is not None:
+            m = self.matcher.match(dl, dr)
+            if m:
+                pl = np.array([kl[x.queryIdx].pt for x in m])
+                pr = np.array([kr[x.trainIdx].pt for x in m])
+                keep = (np.abs(pl[:, 1] - pr[:, 1]) < 1.0) & (pl[:, 0] - pr[:, 0] > -16)
+                pl, pr = pl[keep], pr[keep]
+        return RectifyResult(True, np.eye(3), np.zeros(3), len(pl), 0.0, pl, pr)
+
+    def score(self, job):
+        """Ground truth for one live mask: which pixels really exceed the comfort limit."""
+        if not self.check_lock.acquire(blocking=False):
+            return  # still scoring the previous frame
+        try:
+            hdr, K, ml, flat = job
+            h, w = ml.shape
+            Ks = []
+            for i in range(2):  # the renderer shifts each eye's image for convergence
+                Ki = K.copy()
+                Ki[0, 2] += float(hdr["shift_ndc"][i]) * w / 2
+                Ks.append(Ki)
+            RL, RR = np.array(hdr["RL"], float).T, np.array(hdr["RR"], float).T
+            pL, pR = np.array(hdr["posL"], float), np.array(hdr["posR"], float)
+            step = 2
+            _, rng = self.session.terrain.render(pL, RL, Ks[0], w, h)
+            from .camera import pixel_grid, pixel_rays
+            u, v = pixel_grid(w, h, step)
+            d = pixel_rays(Ks[0], RL, u, v)
+            r = rng[::step, ::step]
+            fin = np.isfinite(r)
+            P = pL + d * np.where(fin, r, 0.0)[..., None]
+            ur, _, _ = project(P, pR, RR, Ks[1])
+            ui, _, _ = project(d, pR, RR, Ks[1], at_infinity=True)
+            dx = u - np.where(fin, ur, ui)
+            cfg = self.session.cfg
+            lim = cfg.comfort.max_crossed_disparity_deg / (cfg.comfort.display_hfov_deg / w)
+            need = dx > lim
+            for name, m in (("", ml), ("_flat", flat)):
+                vis = m[::step, ::step] < 0.5
+                self.stats["missed" + name].append(float((vis & need).mean()))
+                self.stats["over" + name].append(float((~vis & ~need).mean()))
+            self.stats["needed"].append(float(need.mean()))
+            self.stats["masked"].append(float((ml[::step, ::step] >= 0.5).mean()))
+            self.stats["checked"] += 1
+        finally:
+            self.check_lock.release()
+
+    def summary(self) -> dict:
+        s = self.stats
+        def agg(x):
+            return {"median": round(float(np.median(x)), 4), "worst": round(float(np.max(x)), 4)} if x else None
+        out = {"frames": s["frames"], "ms": agg(s["ms"]), "checked": s["checked"]}
+        for k in ("needed", "masked", "missed", "over", "missed_flat", "over_flat"):
+            out[k] = agg(s[k])
+        return out
 
 
 class LiveSession:
-    def __init__(self, cfg: Config, sitl: bool, heading: float, baseline: float, terrain: Terrain):
+    def __init__(self, cfg: Config, sitl: bool, heading: float, baseline: float, terrain: Terrain,
+                 mask_mode: str = "stereo"):
         self.cfg, self.sitl, self.heading, self.baseline, self.terrain = cfg, sitl, heading, baseline, terrain
         self.lock = threading.Lock()
         self.axes = {"fwd": 0.0, "right": 0.0, "up": 0.0, "pitch": 0.0}
         self.pending: list[dict] = []
-        self.flags = {"rectify": True, "mask": True}
+        self.default_mask = mask_mode
+        self.flags = {"rectify": True, "mask": mask_mode}
+        self.mask_ctx = (100.0, 50.0)   # (height above ground, baseline) for the flat-ground fallback
         self.events: deque[str] = deque(maxlen=8)
         self.snapshot: dict | None = None
         self.seq = 0
@@ -75,7 +206,7 @@ class LiveSession:
                                         heading_deg=self.heading, baseline_m=self.baseline)
         self.rect_err = np.zeros(3)  # residual rectification error, deg (pitch, yaw, roll)
         self._view_R = None          # last forward-looking camera rotations (held during calibration)
-        self.flags.update(rectify=True, mask=True)  # don't let a comparison toggle leak into a new flight
+        self.flags.update(rectify=True, mask=self.default_mask)  # don't let a comparison toggle leak into a new flight
         self.t = 0.0
         self.events.clear()
         self.events.append("Ready: press Start / Enter to launch")
@@ -89,6 +220,8 @@ class LiveSession:
                     self.axes[k] = float(np.clip(msg.get(k, 0.0), -1.0, 1.0))
             elif kind == "cmd":
                 self.pending.append({k: v for k, v in msg.get("cmd", {}).items() if k in ONE_SHOT})
+            elif kind == "toggle" and msg.get("flag") == "mask":
+                self.flags["mask"] = MASK_MODES[(MASK_MODES.index(self.flags["mask"]) + 1) % len(MASK_MODES)]
             elif kind == "toggle" and msg.get("flag") in self.flags:
                 self.flags[msg["flag"]] = not self.flags[msg["flag"]]
             elif kind == "fault":
@@ -169,6 +302,7 @@ class LiveSession:
         with self.lock:
             flags = dict(self.flags)
             events = list(self.events)
+            self.mask_ctx = (agl, b_est)
         snap = {
             "t": round(self.t, 3),
             "mode": out.mode.value, "alpha": out.stereo_alpha, "mono": out.mono_source,
@@ -201,7 +335,7 @@ def terrain_assets(T: Terrain) -> dict[str, bytes]:
 
 
 # ---------------------------------------------------------------------- web server
-def make_app(session: LiveSession, assets: dict[str, bytes]):
+def make_app(session: LiveSession, assets: dict[str, bytes], masker: MaskWorker):
     from aiohttp import WSMsgType, web
 
     async def index(_):
@@ -228,7 +362,29 @@ def make_app(session: LiveSession, assets: dict[str, bytes]):
                     await ws.send_str(json.dumps(snap))
                 await asyncio.sleep(1 / 120)
 
-        task = asyncio.create_task(sender())
+        loop = asyncio.get_running_loop()
+        frame = {"data": None}
+        ready = asyncio.Event()
+
+        async def mask_loop():
+            # Eye frames for the stereo ground mask are computed here, never in the receive
+            # loop, so pilot input is never queued behind them. Only the newest frame is kept.
+            while not ws.closed:
+                await ready.wait()
+                ready.clear()
+                data, frame["data"] = frame["data"], None
+                if data is None:
+                    continue
+                try:
+                    reply, job = await loop.run_in_executor(None, masker.compute, data)
+                except (ValueError, KeyError, TypeError, struct.error) as e:
+                    reply, job = pack({"error": str(e)}), None
+                if not ws.closed:
+                    await ws.send_bytes(reply)
+                if job is not None:
+                    loop.run_in_executor(None, masker.score, job)
+
+        tasks = [asyncio.create_task(sender()), asyncio.create_task(mask_loop())]
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
@@ -236,14 +392,22 @@ def make_app(session: LiveSession, assets: dict[str, bytes]):
                         session.handle(json.loads(msg.data))
                     except (ValueError, KeyError, TypeError):
                         pass
+                elif msg.type == WSMsgType.BINARY:
+                    frame["data"] = msg.data
+                    ready.set()
         finally:
-            task.cancel()
+            for t in tasks:
+                t.cancel()
         return ws
+
+    async def maskstats(_):
+        return web.json_response(masker.summary())
 
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_get("/terrain/{name}", terrain)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/maskstats", maskstats)
     app.router.add_static("/static/", VIEWER_DIR)
     return app
 
@@ -259,6 +423,10 @@ def main(argv=None):
     ap.add_argument("--display-hfov", type=float, default=None, help="headset horizontal FOV, deg")
     ap.add_argument("--wind", type=float, default=None)
     ap.add_argument("--rtk", action="store_true")
+    ap.add_argument("--mask", choices=MASK_MODES, default="stereo",
+                    help="initial ground mask (M cycles): stereo = measured from the eye pair, flat = flat ground")
+    ap.add_argument("--mask-check", action="store_true",
+                    help="score every live stereo mask against ground truth (GET /maskstats)")
     a = ap.parse_args(argv)
 
     from aiohttp import web
@@ -277,14 +445,17 @@ def main(argv=None):
         print("note: yaw calibration off without --rtk")
     print("generating terrain...")
     T = Terrain.generate()
-    session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T)
+    session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T, a.mask)
+    masker = MaskWorker(session, a.mask_check)
     th = threading.Thread(target=session.run, daemon=True)
     th.start()
     print(f"viewer: http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}")
     try:
-        web.run_app(make_app(session, terrain_assets(T)), host=a.host, port=a.port, print=None)
+        web.run_app(make_app(session, terrain_assets(T), masker), host=a.host, port=a.port, print=None)
     finally:
         session.stop.set()
+        if masker.stats["frames"]:
+            print("stereo mask:", json.dumps(masker.summary()))
 
 
 if __name__ == "__main__":

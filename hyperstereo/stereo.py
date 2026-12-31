@@ -42,14 +42,21 @@ class RectifyResult:
     pts_r_rect: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))
 
 
+def to_gray(img: np.ndarray) -> np.ndarray:
+    """uint8 grayscale from a float RGB image in 0..1, a uint8 RGB image, or uint8 gray."""
+    if img.dtype != np.uint8:
+        img = (np.clip(img, 0, 1) * 255).astype(np.uint8)
+    return img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+
+
 class FeatureRectifier:
     """Estimates right-vs-left camera rotation from ORB matches (vertical residuals only)."""
 
     def __init__(self, K: np.ndarray, min_inliers: int = 40, max_resid_px: float = 1.0,
-                 smoothing: float = 0.5, max_angle_deg: float = 5.0):
+                 smoothing: float = 0.5, max_angle_deg: float = 5.0, nfeatures: int = 1500):
         self.K = K
         self.Kinv = np.linalg.inv(K)
-        self.orb = cv2.ORB_create(nfeatures=1500, fastThreshold=10)
+        self.orb = cv2.ORB_create(nfeatures=nfeatures, fastThreshold=10)
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
         self.min_inliers = min_inliers
         self.max_resid_px = max_resid_px
@@ -83,8 +90,7 @@ class FeatureRectifier:
         calibration). It's held fixed instead of being fitted, since vertical residuals
         barely constrain it."""
         yaw = None if yaw_deg is None else float(np.radians(yaw_deg))
-        gl = cv2.cvtColor((img_l * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
-        gr = cv2.cvtColor((img_r * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+        gl, gr = to_gray(img_l), to_gray(img_r)
         kl, dl = self.orb.detectAndCompute(gl, None)
         kr, dr = self.orb.detectAndCompute(gr, None)
         fail = RectifyResult(False, np.eye(3), np.zeros(3), 0, np.inf)
@@ -233,7 +239,13 @@ def make_dem_depth_fn(terrain, blur_cells: float = 2.0, noise_m: float = 5.0, se
 def ground_mask(K, width, height, cam_yaw, cam_pitch, cam_roll, agl_m, baseline_m,
                 comfort: ComfortConfig, soft_deg: float = 1.0, step: int = 1) -> np.ndarray:
     """0..1 mask of pixels whose *flat-ground* parallax would exceed the comfort limit."""
-    R = cam_rotation(cam_yaw, cam_pitch, cam_roll)
+    return ground_mask_R(K, width, height, cam_rotation(cam_yaw, cam_pitch, cam_roll), agl_m, baseline_m,
+                         comfort, soft_deg, step)
+
+
+def ground_mask_R(K, width, height, R, agl_m, baseline_m, comfort: ComfortConfig, soft_deg: float = 1.0,
+                  step: int = 1) -> np.ndarray:
+    """ground_mask for a camera given by its rotation matrix (columns = camera axes in world)."""
     u, v = pixel_grid(width, height, step)
     d = pixel_rays(K, R, u, v)
     elev = np.degrees(np.arcsin(np.clip(d[..., 2], -1, 1)))     # negative = below horizon
@@ -275,8 +287,7 @@ def stereo_mask(img_l: np.ndarray, img_r: np.ndarray, H: np.ndarray, shift_px: f
     """
     h, w = img_l.shape[:2]
     rr = cv2.warpPerspective(img_r, H, (w, h), borderMode=cv2.BORDER_CONSTANT)
-    gl = cv2.cvtColor((np.clip(img_l, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
-    gr = cv2.cvtColor((np.clip(rr, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    gl, gr = to_gray(img_l), to_gray(rr)
     bs, mind = 5, -16
     sgbm = cv2.StereoSGBM_create(minDisparity=mind, numDisparities=num_disp, blockSize=bs,
                                  P1=8 * bs * bs, P2=32 * bs * bs, disp12MaxDiff=1, uniquenessRatio=10,

@@ -126,16 +126,58 @@ scene.add(terrain);
 const cams = [new THREE.PerspectiveCamera(40, 1, 2, 40000), new THREE.PerspectiveCamera(40, 1, 2, 40000)];
 for (const c of cams) c.matrixAutoUpdate = false;
 const rts = [new THREE.WebGLRenderTarget(4, 4), new THREE.WebGLRenderTarget(4, 4)];
+// Small copies of both eyes, read back for the stereo ground mask.
+// A mask is used until it's MASK_MAX_AGE_MS old (since capture), or until the baseline has
+// changed by MASK_MAX_DB since capture (disparity scales with it); then the flat-ground mask
+// takes over. Rotation since capture is re-projected; forward motion moves the boundary by
+// only ~0.05 deg/s. A request unanswered for MASK_TIMEOUT_MS is given up and a new one sent.
+const MASK_W = 480, MASK_PERIOD_MS = 100, MASK_MAX_AGE_MS = 1500, MASK_MAX_DB = 0.05, MASK_TIMEOUT_MS = 2000;
+const aRts = [new THREE.WebGLRenderTarget(4, 4), new THREE.WebGLRenderTarget(4, 4)];
+let maskW = 4, maskH = 4;
+
+// Stereo ground mask: one 8-bit texture per eye, measured by the server from a small
+// read-back copy of both eyes (see live.py). Rows arrive bottom-up, matching GL texture rows.
+function maskTexture() {
+  const t = new THREE.DataTexture(new Uint8Array(16), 4, 4, THREE.RedFormat, THREE.UnsignedByteType);
+  t.minFilter = t.magFilter = THREE.LinearFilter; t.flipY = false; t.needsUpdate = true;
+  return t;
+}
+const maskTex = [maskTexture(), maskTexture()];
 
 const compMat = new THREE.ShaderMaterial({
   depthTest: false, depthWrite: false,
   uniforms: { tL: { value: rts[0].texture }, tR: { value: rts[1].texture }, mode: { value: 0 },
-              alpha: { value: 0 }, monoR: { value: 0 } },
+              alpha: { value: 0 }, monoR: { value: 0 },
+              mL: { value: maskTex[0] }, mR: { value: maskTex[1] }, useMask: { value: 0 },
+              // Per eye: rotation from the current camera to the capture camera (view space),
+              // and (fx, fy, shift) of the projection now and at capture, in NDC units.
+              capM0: { value: new THREE.Matrix3() }, capM1: { value: new THREE.Matrix3() },
+              nowP0: { value: new THREE.Vector3(1, 1, 0) }, nowP1: { value: new THREE.Vector3(1, 1, 0) },
+              capP0: { value: new THREE.Vector3(1, 1, 0) }, capP1: { value: new THREE.Vector3(1, 1, 0) } },
   vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
   fragmentShader: `
-    uniform sampler2D tL, tR; uniform int mode, monoR; uniform float alpha; varying vec2 vUv;
+    uniform sampler2D tL, tR, mL, mR; uniform int mode, monoR; uniform float alpha, useMask;
+    uniform mat3 capM0, capM1; uniform vec3 nowP0, nowP1, capP0, capP1; varying vec2 vUv;
+    // The mask was measured on frames rendered a few frames ago: re-project it by the camera
+    // rotation since then (translation is negligible against ground hundreds of metres away).
+    float maskAt(sampler2D m, mat3 capM, vec3 nowP, vec3 capP, vec2 uv) {
+      vec2 ndc = uv * 2.0 - 1.0;
+      vec3 c = capM * vec3((ndc.x - nowP.z) / nowP.x, ndc.y / nowP.y, -1.0);
+      if (c.z >= 0.0) return 0.0;
+      vec2 uc = vec2(capP.x * c.x / -c.z + capP.z, capP.y * c.y / -c.z) * 0.5 + 0.5;
+      if (any(lessThan(uc, vec2(0.0))) || any(greaterThan(uc, vec2(1.0)))) return 0.0;
+      return texture2D(m, uc).r;
+    }
+    vec3 dimmed(vec3 col, float m) {
+      float g = dot(col, vec3(0.3333));
+      return mix(col, vec3(0.25 * g) + 0.15 * col, m);
+    }
     vec3 eye(int which, vec2 uv) {
       vec3 L = texture2D(tL, uv).rgb, R = texture2D(tR, uv).rgb;
+      if (useMask > 0.5) {
+        L = dimmed(L, maskAt(mL, capM0, nowP0, capP0, uv));
+        R = dimmed(R, maskAt(mR, capM1, nowP1, capP1, uv));
+      }
       vec3 mono = monoR == 1 ? R : L;
       return mix(mono, which == 0 ? L : R, alpha);
     }
@@ -165,6 +207,9 @@ function resize() {
   eyeW = Math.max(1, Math.round((isSplit() ? w / 2 : w) * pr));
   eyeH = Math.max(1, Math.round(h * pr));
   for (const rt of rts) rt.setSize(eyeW, eyeH);
+  maskW = MASK_W;
+  maskH = Math.max(120, Math.min(540, Math.round(MASK_W * eyeH / eyeW)));
+  for (const rt of aRts) rt.setSize(maskW, maskH);
 }
 window.addEventListener('resize', resize);
 resize();
@@ -221,13 +266,99 @@ function sampleAt(now) {
 let snap = null, ws = null, connected = false;
 function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-  ws.onopen = () => { connected = true; status.style.display = 'none'; };
-  ws.onmessage = (ev) => { snap = JSON.parse(ev.data); onSnapshot(snap); };
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { connected = true; status.style.display = 'none'; maskPending = null; };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') { snap = JSON.parse(ev.data); onSnapshot(snap); } else onMask(ev.data);
+  };
   ws.onclose = () => { connected = false; status.style.display = 'block';
     status.textContent = 'Disconnected from server, retrying…'; setTimeout(connect, 1000); };
 }
 connect();
 const send = (o) => { if (connected) ws.send(JSON.stringify(o)); };
+
+// ---------------------------------------------------------------- stereo ground mask
+// Pose of a three.js camera as NEU position and camera axes (x right, y down, z forward).
+const _e = new THREE.Matrix4();
+function neuPose(cam) {
+  const m = cam.matrixWorld.elements;  // columns: right, up, back, position (three.js space)
+  const neu = (x, y, z) => [-z, x, y];
+  return { pos: neu(m[12], m[13], m[14]),
+           R: [neu(m[0], m[1], m[2]), neu(-m[4], -m[5], -m[6]), neu(-m[8], -m[9], -m[10])] };
+}
+const projP = (cam) => new THREE.Vector3(cam.projectionMatrix.elements[0], cam.projectionMatrix.elements[5],
+                                         -cam.projectionMatrix.elements[8]);
+let maskPending = null, maskSeq = 0, maskCap = null, maskTime = -1e9, maskInfo = { ms: 0, valid: 0, rtt: 0 };
+let lastCapture = -1e9;
+const captures = new Map();  // id -> capture poses, for replies that arrive after a timeout
+const pix = [new Uint8Array(0), new Uint8Array(0)];
+
+function captureMask(now, hfov, baseline) {
+  const n = maskW * maskH, hdr = { id: ++maskSeq, w: maskW, h: maskH, hfov, shift_ndc: [], RL: null, RR: null };
+  const msg = new Uint8Array(2 * n);
+  const cap = { id: hdr.id, R: [], P: [], B: baseline };
+  terrainMat.uniforms.maskOn.value = 0;
+  for (let i = 0; i < 2; i++) {
+    const c = cams[i];
+    sky.position.setFromMatrixPosition(c.matrixWorld); sky.updateMatrixWorld(true);
+    terrainMat.uniforms.camPos.value.setFromMatrixPosition(c.matrixWorld);
+    renderer.setRenderTarget(aRts[i]);
+    renderer.render(scene, c);
+    if (pix[i].length !== 4 * n) pix[i] = new Uint8Array(4 * n);
+    renderer.readRenderTargetPixels(aRts[i], 0, 0, maskW, maskH, pix[i]);
+    const p = pix[i], off = i * n;
+    for (let j = 0; j < n; j++) msg[off + j] = (77 * p[4 * j] + 150 * p[4 * j + 1] + 29 * p[4 * j + 2]) >> 8;
+    const pose = neuPose(c);
+    if (i === 0) { hdr.posL = pose.pos; hdr.RL = pose.R; } else { hdr.posR = pose.pos; hdr.RR = pose.R; }
+    hdr.shift_ndc.push(-c.projectionMatrix.elements[8]);
+    cap.R.push(new THREE.Matrix3().setFromMatrix4(_e.extractRotation(c.matrixWorld)));
+    cap.P.push(projP(c));
+  }
+  renderer.setRenderTarget(null);
+  const h = new TextEncoder().encode(JSON.stringify(hdr));
+  const out = new Uint8Array(4 + h.length + msg.length);
+  new DataView(out.buffer).setUint32(0, h.length, true);
+  out.set(h, 4); out.set(msg, 4 + h.length);
+  ws.send(out.buffer);
+  cap.sent = now;
+  captures.set(cap.id, cap);
+  for (const id of captures.keys()) if (id < cap.id - 8) captures.delete(id);
+  maskPending = cap;
+  lastCapture = now;
+}
+
+function onMask(buf) {
+  const n0 = new DataView(buf).getUint32(0, true);
+  const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n0)));
+  if (maskPending && maskPending.id === hdr.id) maskPending = null;
+  const cap = captures.get(hdr.id);
+  if (hdr.error || !cap || (maskCap && cap.id <= maskCap.id)) return;  // unknown or older than the one shown
+  const n = hdr.w * hdr.h;
+  for (let i = 0; i < 2; i++) {
+    const t = maskTex[i];
+    if (t.image.width !== hdr.w || t.image.height !== hdr.h) {
+      t.dispose();
+      t.image = { data: new Uint8Array(n), width: hdr.w, height: hdr.h };
+    }
+    t.image.data.set(new Uint8Array(buf, 4 + n0 + i * n, n));
+    t.needsUpdate = true;
+  }
+  maskCap = cap;
+  maskTime = cap.sent;   // age is counted from capture
+  maskInfo = { ms: hdr.ms, valid: hdr.valid, rtt: performance.now() - cap.sent };
+  window.__mask = { frames: (window.__mask?.frames || 0) + 1, ...maskInfo };
+}
+
+const _now = new THREE.Matrix3();
+function applyMaskUniforms() {
+  const u = compMat.uniforms;
+  for (let i = 0; i < 2; i++) {
+    _now.setFromMatrix4(_e.extractRotation(cams[i].matrixWorld));
+    u[`capM${i}`].value.copy(maskCap.R[i]).transpose().multiply(_now);
+    u[`nowP${i}`].value.copy(projP(cams[i]));
+    u[`capP${i}`].value.copy(maskCap.P[i]);
+  }
+}
 
 // ---------------------------------------------------------------- input
 const keys = new Set();
@@ -290,6 +421,14 @@ function pollInput(now) {
 }
 
 // ---------------------------------------------------------------- HUD
+let maskLive = false;
+const maskStat = { n: 0, live: 0 };  // frames in stereo-mask mode with a usable mask (exposed for tests)
+window.__maskStat = maskStat;
+function maskLabel(m) {
+  if (m !== 'stereo') return m.toUpperCase();
+  if (maskLive) return `STEREO (${maskInfo.ms.toFixed(0)} ms, ${maskInfo.rtt.toFixed(0)} ms round trip)`;
+  return maskCap ? 'STEREO (stale, using flat)' : 'STEREO (flat until ready)';
+}
 const hudL = $('hudL'), hudR = $('hudR');
 let hudOn = true;
 function hud(s, padOn) {
@@ -299,7 +438,7 @@ function hud(s, padOn) {
 B ${s.baseline.toFixed(0)} m (→${s.baseline_target.toFixed(0)})  sep ${s.sep.toFixed(1)} m
 hdg ${s.heading.toFixed(0)}°  AGL ${s.agl.toFixed(0)} m  pitch ${s.view_pitch.toFixed(1)}°
 scale ×${(s.baseline / 0.063).toFixed(0)}  ${health}
-rect ${flags.rectify ? 'ON' : 'OFF'}  mask ${flags.mask ? 'ON' : 'OFF'}  ${view === 'cross' ? 'CROSS-EYED' : view}  ${padOn ? 'pad' : 'keys'}  ${s.sitl ? 'SITL' : 'sim'}
+rect ${flags.rectify ? 'ON' : 'OFF'}  mask ${maskLabel(flags.mask)}  ${view === 'cross' ? 'CROSS-EYED' : view}  ${padOn ? 'pad' : 'keys'}  ${s.sitl ? 'SITL' : 'sim'}
 ${s.events.slice(-3).join('\n')}
 press ? for controls`;
   const off = 6;  // px of crossed disparity per eye so the HUD floats in front of the scene
@@ -330,7 +469,19 @@ function frame(now) {
   placeCamera(cams[0], smp.L, s.hfov, stereo ? margin : 0);
   placeCamera(cams[1], rectify ? smp.Rrect : smp.R, s.hfov, stereo ? -margin : 0);
   terrainMat.uniforms.eLim.value = s.e_lim_deg * Math.PI / 180;
-  terrainMat.uniforms.maskOn.value = s.flags.mask && stereo ? 1 : 0;
+  for (const c of cams) c.updateMatrixWorld(true);
+  const wantStereoMask = s.flags.mask === 'stereo' && stereo;
+  if (wantStereoMask && connected) {
+    if (maskPending && now - maskPending.sent > MASK_TIMEOUT_MS) maskPending = null;  // lost reply
+    if (!maskPending && now - lastCapture >= MASK_PERIOD_MS) captureMask(now, s.hfov, s.baseline);
+  }
+  maskLive = wantStereoMask && maskCap !== null && now - maskTime < MASK_MAX_AGE_MS
+    && Math.abs(s.baseline - maskCap.B) < MASK_MAX_DB * maskCap.B;
+  if (wantStereoMask) { maskStat.n++; if (maskLive) maskStat.live++; }
+  // Flat-ground mask in the terrain shader: chosen, or the fallback while no recent stereo mask.
+  terrainMat.uniforms.maskOn.value = stereo && (s.flags.mask === 'flat' || (wantStereoMask && !maskLive)) ? 1 : 0;
+  compMat.uniforms.useMask.value = maskLive ? 1 : 0;
+  if (maskLive) applyMaskUniforms();
   for (let i = 0; i < 2; i++) {
     const c = cams[i];
     c.updateMatrixWorld(true);

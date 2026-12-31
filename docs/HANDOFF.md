@@ -101,7 +101,8 @@ How to run everything is in `README.md`.
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
 | Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
 | Stereo mask validated only on rendered terrain | Real video (noise, blur, exposure mismatch, water, moving trees) may match worse; the "textured but unmatched = near" rule needs checking on footage | Phase 2 |
-| Live viewer still uses the flat-ground mask | Hills above the horizon go unmasked in the interactive viewer only | Port matching into the viewer loop |
+| Live viewer needs a fast browser for the stereo mask | Masks arrive after one round trip (readback + 37 ms matching). In headless software GL (~6 fps) the round trip was ~1 s and the flat-ground fallback showed 44% of the time | Test on a real GPU; a GPU-side matcher if needed |
+| Viewer falls behind when the browser renders slower than the snapshot rate | Snapshots (50 Hz) queue up and the HUD and controls lag; seen at 3 fps with full-resolution terrain in software GL | Drop stale snapshots; use `?lod=` |
 | Views that are mostly too near stay in stereo | Mask covers nearly the whole frame (e.g. a mountain wall from 40 m) | R4, using `needed_frac` from the mask |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |

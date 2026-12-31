@@ -109,9 +109,17 @@ Press `?` for the control map. Add `--sitl` to fly two ArduPilot SITL instances
 | Start / Back | Enter / Backspace | launch & assemble / recover & land |
 | X | H | resume after HOLD |
 | B | T | toggle rectification (A/B the raw misaligned pair) |
-| | M / V / U | ground mask / cycle view (SBS · anaglyph · 2D · cross-eyed) / HUD |
+| | M / V / U | ground mask stereo · flat · off / cycle view (SBS · anaglyph · 2D · cross-eyed) / HUD |
 | | X | cross-eyed view on/off |
 | | G / N | inject right-drone fault / new flight |
+
+Ground mask: by default (`--mask stereo`) it's measured from the eye pair, as in the offline
+pipeline. About 10 times a second the browser renders a 480-pixel-wide copy of both eyes and
+sends it to the server, which runs dense matching (37 ms per pair on one core) and returns
+both eye masks. The compositor re-projects each mask by the camera rotation since capture.
+While no mask under 1.5 s old is available, or after the baseline has changed by more
+than 5%, the flat-ground mask is used instead; the HUD says which. `--mask-check` scores
+every live mask against ground truth (`http://localhost:8765/maskstats`).
 
 How it works: the browser renders each eye from the drone's *true* camera pose,
 gimbal errors included. Rectification renders the right eye with the left
@@ -201,8 +209,7 @@ See [`docs/eval-baseline-500m.md`](docs/eval-baseline-500m.md) for what changes 
 - [x] Assembly and recovery with altitude-separated crossing
 - [x] Stereo pipeline: rectification, divergence-safe convergence, ground mask
 - [x] Ground mask from stereo disparity (no terrain data, no height above ground):
-      SITL flights worst 0.07% unmasked uncomfortable pixels (offline pipeline; the live
-      viewer still uses the flat-ground mask)
+      SITL flights worst 0.07% unmasked uncomfortable pixels; also live in the viewer
 - [x] Yaw reference without terrain data: mutual-sighting calibration. Built-in sim and
       SITL (`--sitl --rtk`): tour 0 divergent frames, worst 0.025°; fault scenario
       recalibrates after resume.

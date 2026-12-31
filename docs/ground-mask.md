@@ -111,14 +111,49 @@ disparity changes slowly, so a 0.15° margin spans several rows.
   needs masking (the mountain wall above), the mask is right but stereo is pointless.
   This is a natural input to R4 (a baseline cap from the view): `needed_frac` comes for
   free from the mask.
-- **Live viewer still uses the flat-ground mask.** It draws the mask in a WebGL shader;
-  the stereo mask needs a readback and matching in the loop.
+- **Live viewer round trip.** See below: the mask is one round trip old, so it depends on
+  the browser's speed.
 - **Rendered terrain is easy to match.** Real video adds noise, motion blur, exposure
   differences between the cameras, water and moving things (trees, waves). Re-check
   on Phase 2 footage, especially the "textured but unmatched = near" rule.
 - **Heightfield assumption.** Downward closure assumes nothing overhangs. Wires, branches
   or an overhang above the cameras' line of sight would break it. That's unlikely at
   100 m altitude.
+
+## Live viewer
+
+The live viewer (`python -m hyperstereo.live`, default `--mask stereo`) runs the same
+function, the way a companion computer would:
+
+1. About 10 times a second the browser renders a 480-pixel-wide copy of both eyes
+   (already rectified and converged), reads the pixels back, and sends them as 8-bit gray
+   over the WebSocket, together with the capture poses.
+2. The server computes the masks in a separate task that keeps only the newest frame, so
+   pilot input is never queued behind it. The flat-ground fallback for unmatched pixels
+   uses the capture pose. Feature seeds come from plain ORB matches whose rows agree within
+   1 px, since the pair is already rectified. That costs 37 ms per pair on one core
+   (features 9, flat-ground fallback 7, matching and rules 16).
+3. The compositor applies both eye masks, re-projected by each camera's rotation since
+   capture. Forward motion moves the boundary by only about 0.05°/s at full speed.
+4. A mask is used until it is 1.5 s old, or until the baseline differs by more than 5% from
+   capture, since disparity scales with it. Otherwise the flat-ground shader mask is used.
+   M cycles stereo, flat and off.
+
+`--mask-check` scores every live mask against ground truth (terrain ray-marched from the
+capture poses, with each eye's convergence shift), at `GET /maskstats`.
+
+Headless Chromium test (software GL, 960×540, `?lod=4`): the sim was flown into stereo,
+then pitched, sped up, and widened to B = 100 m.
+
+| | Live stereo mask | Flat-ground mask, same frames |
+|---|---|---|
+| Missed (median / worst) | 0% / 0% | 0.04% / 0.07% |
+| Over-masked (median / worst) | 1.7% / 2.1% | 0.9% / 1.3% |
+
+This site is gentle, so the flat-ground mask was nearly right here too. In software GL the
+page ran at about 6 fps and the round trip was about 1 s. A usable stereo mask was on screen
+56% of the time; the flat-ground mask covered the rest. With a real GPU the round trip
+should be close to the 37 ms of compute.
 
 ## Reproduce
 
@@ -130,4 +165,6 @@ python -m hyperstereo.runner scenarios/b200.json --rtk --render --fps 1 --mask f
     --replay out/b200/flight.pkl --out out_flat
 # Single scenes
 python -m hyperstereo.sweep --mask stereo
+# Live, with every mask scored against ground truth
+python -m hyperstereo.live --rtk --mask-check   # then GET http://localhost:8765/maskstats
 ```
