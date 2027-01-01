@@ -86,10 +86,91 @@ The same flight on two ArduCopter SITL instances (3× speed-up), with the cap:
 | Stereo | continuous from 117 s until recovery; 0 holds |
 | Separation vs commanded baseline in stereo | RMS 0.9 m, worst 2.5 m |
 
+Re-rendered with the tracker's re-anchoring (added later, see below), the worst frame
+needing the mask is 64.8% in the sim and 64.6% on SITL. There is 1 divergent frame on SITL
+(0.11°) and none in the sim.
+
 ArduCopter followed the live narrowing without trouble. While flying at 6 m/s, the
 drones trailed their slots by a steady 15 m along track, but that happens with or without the
 cap: the slots move along the heading and the separation stayed on target. There's no
 uncapped SITL run; the built-in sim covers that comparison.
+
+## Too near even at the minimum baseline: 2D fallback
+
+Below the 50 m minimum the cap can't help. Looking at a slope from 40 m, 97–100% of the
+frame is beyond the comfort limit even at 50 m, and stereo is a thin strip at best. The
+same measurement gives a second number: the largest baseline that keeps the uncomfortable
+part of the frame under 80% (`near_2d_masked_frac`). When that is below the minimum
+baseline, the view fades to 2D.
+
+- **NEAR_2D** (a formation mode): the view is 2D, and the pilot keeps flying and steering
+  as usual. The formation flies to the capped baseline at transit speed.
+- **Back to stereo** when that number has stayed above 1.2 × the minimum (60 m) for 3 s.
+  It fades straight in: heading and gimbals never changed, so there's nothing to settle or
+  recalibrate. (Settling would also wait for the drones to stop trailing their slots,
+  which they never do while the pilot flies.)
+- **Settling and fading in** switch to NEAR_2D instead of stereo if the view is already too
+  near, e.g. at the end of a rotation toward a slope. A maneuver from NEAR_2D works as
+  from settling.
+- While the goal is within the 2 m deadband of the minimum, the formation narrows all
+  the way to it, since the too-near check assumes the minimum is what's being flown.
+- `--no-near-2d` stays in stereo instead.
+
+Forward views rarely trigger it: the sky and distant mountains fill the top of the frame.
+Even 2 km out at 40 m above ground the 80% figure stays at 119 m or more. It takes a
+slope filling the frame or a steep downward view (−25° or more, beyond the pilot's −10°
+limit).
+
+### Result: slope flight (`scenarios/wall.json`, built-in sim, rendered)
+
+From launch, the flight heads 288° at B = 100 m and flies 2.4 km toward a rise that ends
+40 m below the drones. It then backs away while still facing the slope, flies in
+again, and turns away.
+
+| | Stay in stereo (`--no-near-2d`) | **2D fallback** |
+|---|---|---|
+| Stereo frames > 80% beyond the comfort limit | 85, worst 96% | **5, worst 83%** |
+| Masked, worst | 98% | **89%** |
+| 2D near the slope | none | 89 s (487–576 s) |
+| Other stereo gaps | 19 s (the rotation) | 19 s (the rotation) |
+| Divergent frames, holds | 0, 0 | 0, 0 |
+
+On the way in, the cap had already narrowed the formation to 50 m when it switched to 2D.
+Stereo came back 36 s after the pilot started backing away, still facing the slope, with
+no recalibration. The 5 remaining frames are the last 5 s before the switch. The 1 s
+smoothing and the coarse 48×27 sensor grid put the switch a few seconds after the true
+frame crossed 80%.
+
+On ArduCopter SITL (3× speed-up), the flight used a 3 m/s wind instead of the default
+6 m/s. Flying 6 m/s into a 6 m/s headwind is beyond the SITL copter (about 10.6 m/s through the
+air): it managed 4.6 m/s and fell 560 m behind its slots, never reaching the slope. The
+built-in sim has no such limit, which is now a gap in the handoff.
+
+| SITL, 3 m/s wind | Cap and 2D fallback off | **Cap + 2D fallback** |
+|---|---|---|
+| Stereo frames > 80% beyond the comfort limit | 198, worst 98% | **2, worst 81%** |
+| 2D near the slope | none | 88 s (489–577 s), 0 holds |
+| Separation vs commanded baseline | | RMS 0.7 m, worst 3.0 m |
+| Divergent frames | 0 | 287, worst 0.53° → **8, worst 0.14°** with re-anchoring |
+
+The slots held to the usual 15 m trail along track.
+
+**The drift tracker had to change.** In two capped SITL runs, the eyes diverged by up to
+0.5° after the live narrowing from 100 to 50 m near the slope. The uncapped run had no
+divergence. The tracker checks yaw against depths it triangulated earlier, and adds new
+points using its current estimate. Its small starting error (the calibration residual,
+about 0.1°) grew from 0.2° to 0.8° as the baseline halved and the terrain came close. With
+calibration alone the same flight had 17 divergent frames, worst 0.20°. Adding points less
+often or not at all made it worse, and so did placing the cloud with the true camera
+attitude.
+
+The fix: the tracker re-anchors on the calibration (a new 2 s reference) whenever the
+baseline has changed by more than 10% since its reference (`--track-rebase`, 0 turns it
+off). Replayed with it, the SITL wall flight had 8 divergent frames, worst 0.14°, all
+between the start of the narrowing and the first re-anchor. The sim wall and sim ridge
+flights stayed at 0 divergent frames, and the SITL ridge had 1 (0.11°). The cost is that
+any true gimbal drift since calibration is dropped at each re-anchor until tracking picks
+it up again. Periodic recalibration (every 10 minutes) still bounds it.
 
 ## Limits and next steps
 
@@ -100,6 +181,9 @@ uncapped SITL run; the built-in sim covers that comparison.
   for the cap. The live viewer still uses the sim sensor, not its stereo masks.
 - **Widening is slow** (0.5 m/s: about 3 minutes from 110 to 200 m). The pilot can
   always command a maneuver to widen faster, at the cost of a stereo gap.
+- **The 80% threshold for 2D is a guess** too, for headset trials.
+- **The drift tracker's re-anchoring is a workaround.** Better: keep depths relative to
+  the baseline they were measured at, or weight old points by the depth error they carry.
 - **No terrain following.** The cap narrows the stereo near hills; it does nothing about
   flying into them. `ridge.json` stops 500 m short of rising ground.
 
@@ -109,4 +193,6 @@ uncapped SITL run; the built-in sim covers that comparison.
 python -m hyperstereo.runner scenarios/ridge.json --rtk --render --fps 1
 python -m hyperstereo.runner scenarios/ridge.json --rtk --render --fps 1 --no-view-cap --out out_nocap
 python -m hyperstereo.runner scenarios/ridge.json --sitl --rtk --render --fps 1   # SITL running
+python -m hyperstereo.runner scenarios/wall.json --rtk --render --fps 1
+python -m hyperstereo.runner scenarios/wall.json --rtk --render --fps 1 --no-near-2d --out out_stay
 ```

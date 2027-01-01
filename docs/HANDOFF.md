@@ -98,6 +98,7 @@ How to run everything is in `README.md`.
 
 | Gap | Impact | Fix (see roadmap) |
 |---|---|---|
+| Pilot speed isn't limited by wind | Flying 6 m/s into a 6 m/s wind, ArduCopter SITL manages 4.6 m/s and the drones fall hundreds of metres behind their slots (the built-in sim has no airspeed limit) | Limit the formation's speed from the drones' achieved ground speed, or warn the pilot |
 | Drift tracker runs only in the offline pipeline | Not in the live viewer or a real-time path yet; untested on views with few distant features | Port to companion computer |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
 | Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
@@ -106,7 +107,6 @@ How to run everything is in `README.md`.
 | Viewer falls behind when the browser renders slower than the snapshot rate | Snapshots (50 Hz) queue up and the HUD and controls lag; seen at 3 fps with full-resolution terrain in software GL | Drop stale snapshots; use `?lod=` |
 | Baseline cap fraction (60% of the frame) is a guess | Sets how far the formation narrows near terrain | Headset trials; maybe a pilot setting |
 | View cap measured by a sim depth sensor | On hardware it should come from the stereo mask's disparities; the live viewer doesn't use its masks for the cap yet | Companion computer |
-| Views too near even at the 50 m minimum stay in stereo | Mask covers most of the frame (e.g. a mountain wall from 40 m) | Drop to 2D when the cap would go below the minimum |
 | No terrain following | Flying at a fixed height toward rising ground would hit it; the cap only narrows the stereo | Terrain-following altitude from a rangefinder |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
@@ -161,8 +161,13 @@ How to run everything is in `README.md`.
   beyond the comfort limit, from measured disparities (no terrain data). In stereo it
   narrows live at 3 m/s; it widens back live at 0.5 m/s to the pilot's target as the view opens
   up. Ridge flight at 200 m: the worst frame needing the mask fell from 75% to 62%, B went
-  200 → 113 → 200 m with no stereo gap, and divergent frames fell from 10 to 0. Details:
-  `docs/baseline-cap.md`.
+  200 → 113 → 200 m with no stereo gap, and divergent frames fell from 10 to 0. When even
+  50 m would leave over 80% of the frame beyond the limit, it fades to 2D (`NEAR_2D`) and
+  returns once the view has been clear for 3 s. On a slope flight, stereo frames over 80%
+  uncomfortable fell from 85 to 5 (sim) and from 198 to 2 (SITL). The SITL run showed the
+  drift tracker building up a yaw bias after the live narrowing (up to 0.53°). It now
+  re-anchors on the calibration whenever the baseline changes by 10%: worst 0.14°.
+  Details: `docs/baseline-cap.md`.
 
 ### Pipeline improvements
 

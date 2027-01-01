@@ -59,7 +59,8 @@ Options: `--rtk` (2 cm GPS; needed for yaw calibration), `--wind 10`, `--seed N`
 `--width/--height/--hfov`, `--yaw-ref track|calib|dem|none` (how convergence learns the yaw
 between the cameras; default `track`, calibration plus image-based drift tracking, which needs
 no terrain data), `--no-calib`, `--compass-drift 0.5`, `--mask stereo|flat`, `--track-ref 2` (drift tracker reference
-window, s). Every `--render` run saves `flight.pkl`; `--replay <out>/<scenario>/flight.pkl`
+window, s), `--track-rebase 0.1` (start a new tracker reference when the baseline changes by
+this fraction; 0 = never), `--no-view-cap`, `--no-near-2d`. Every `--render` run saves `flight.pkl`; `--replay <out>/<scenario>/flight.pkl`
 re-renders that exact flight (with a different `--out`), e.g. to compare `--yaw-ref` options on
 one SITL flight.
 
@@ -155,7 +156,10 @@ Velocities (`v_forward`, `v_right`, `v_up`) stay in effect until changed. `rotat
 (signed, + = clockwise), `baseline_m`, `view_pitch_deg`, `start`, `recover` and `resume`
 each fire once. The baseline is also capped by the view (`docs/baseline-cap.md`): near
 terrain narrows it live, in stereo, and it widens back to the pilot's target as the view
-opens up (`--no-view-cap` to turn off). A baseline change of up to 5 m is flown live in stereo; anything
+opens up (`--no-view-cap` to turn off). If the view is too near even at the 50 m minimum
+(over 80% of the frame beyond the limit, e.g. facing a slope from 40 m), the view fades to
+2D (`NEAR_2D`) while the pilot keeps flying, and stereo returns once it clears
+(`--no-near-2d` to stay in stereo). A baseline change of up to 5 m is flown live in stereo; anything
 larger becomes a fade-out / transit / settle maneuver.
 
 ## Phase 0 findings so far
@@ -210,6 +214,7 @@ See [`docs/eval-baseline-500m.md`](docs/eval-baseline-500m.md) for what changes 
 - [x] Formation controller with arc rotation, live and maneuvered baseline changes
 - [x] Baseline cap from the view: ridge flight at 200 m keeps the frame needing the mask
       at ≤62% (75% uncapped), no stereo gaps; built-in sim and SITL
+- [x] 2D fallback when the view is too near even at the minimum baseline (`NEAR_2D`)
 - [x] Rotate / settle / lock state machine with fades, HOLD failsafe and resume
 - [x] Assembly and recovery with altitude-separated crossing
 - [x] Stereo pipeline: rectification, divergence-safe convergence, ground mask

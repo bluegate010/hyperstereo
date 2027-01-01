@@ -1,0 +1,17 @@
+{
+  "name": "wall",
+  "heading_deg": 288,
+  "baseline_m": 100,
+  "duration_s": 1100,
+  "events": [
+    {"t": 1,   "cmd": {"start": true}},
+    {"t": 110, "cmd": {"v_forward": 6.0}},
+    {"t": 505, "cmd": {"v_forward": 0.0}},
+    {"t": 540, "cmd": {"v_forward": -6.0}},
+    {"t": 660, "cmd": {"v_forward": 0.0}},
+    {"t": 690, "cmd": {"v_forward": 6.0}},
+    {"t": 750, "cmd": {"v_forward": 0.0}},
+    {"t": 780, "cmd": {"rotate_deg": 180}},
+    {"t": 900, "cmd": {"recover": true}}
+  ]
+}

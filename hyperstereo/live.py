@@ -293,8 +293,9 @@ class LiveSession:
         c0, c1 = self.backend.camera_poses()
         b_est = float(np.linalg.norm(states[0].pos - states[1].pos))
         disp = self.sensor.disparities(c0.pos, cam_rotation(c0.yaw_deg, c0.pitch_deg, c0.roll_deg), c1.pos)
-        self.ctrl.set_view_cap(baseline_cap(disp, b_est, self.cfg.camera.width, self.cfg.comfort,
-                                            self.cfg.controller.view_cap_masked_frac))
+        cc, w = self.cfg.controller, self.cfg.camera.width
+        self.ctrl.set_view_cap(baseline_cap(disp, b_est, w, self.cfg.comfort, cc.view_cap_masked_frac),
+                               baseline_cap(disp, b_est, w, self.cfg.comfort, cc.near_2d_masked_frac))
 
     def _publish(self, out, states):
         cfg = self.cfg
@@ -445,6 +446,8 @@ def main(argv=None):
     ap.add_argument("--mask", choices=MASK_MODES, default="stereo",
                     help="initial ground mask (M cycles): stereo = measured from the eye pair, flat = flat ground")
     ap.add_argument("--no-view-cap", action="store_true", help="don't cap the baseline from the view (R4)")
+    ap.add_argument("--no-near-2d", action="store_true",
+                    help="stay in stereo even when the view is too near at the minimum baseline")
     ap.add_argument("--mask-check", action="store_true",
                     help="score every live stereo mask against ground truth (GET /maskstats)")
     a = ap.parse_args(argv)
@@ -465,6 +468,8 @@ def main(argv=None):
         print("note: yaw calibration off without --rtk")
     if a.no_view_cap:
         cfg.controller.view_cap = False
+    if a.no_near_2d:
+        cfg.controller.near_2d = False
     print("generating terrain...")
     T = Terrain.generate()
     session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T, a.mask)

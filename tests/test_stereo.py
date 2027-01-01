@@ -139,3 +139,18 @@ def test_stereo_mask_catches_what_flat_ground_misses(terrain):
     sky = ~np.isfinite(rl)
     assert sm[sky].max() < 0.5
     assert smr.shape == sm.shape
+
+
+def test_drift_tracker_reanchors_after_a_large_baseline_change(terrain):
+    from hyperstereo.drift import DriftTracker
+    tr = DriftTracker(K, rebase_frac=0.1)
+    rect = FeatureRectifier(K)
+    yaw = 30.0
+    for t, B in ((0.0, 100.0), (3.0, 95.0), (6.0, 85.0)):
+        pl, pr = np.array([0.0, 0.0, 100.0]) - right_vec(yaw) * B / 2, np.array([0.0, 0.0, 100.0]) + right_vec(yaw) * B / 2
+        il, _ = terrain.render(pl, cam_rotation(yaw, -3, 0), K, W, H)
+        ir, _ = terrain.render(pr, cam_rotation(yaw, -3, 0), K, W, H)
+        conv = tr.step(rect.estimate(il, ir, yaw_deg=tr.yaw_deg), cam_rotation(yaw, -3, 0), pl, B, t)
+        if t == 3.0:
+            assert conv.method == "tracked" and tr.ref_baseline == 100.0   # within 10%: keeps the cloud
+    assert conv.method == "calibrated" and tr.ref_baseline == 85.0          # 15% narrower: new reference

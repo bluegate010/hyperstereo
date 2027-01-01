@@ -284,3 +284,50 @@ def test_view_cap_off():
     ctrl.cfg.view_cap = False
     run_capped(ctrl, lambda t: 80.0, 30.0, 0.0, lambda t: PilotInput(start=t < 0.05))
     assert ctrl.formation.baseline_m == pytest.approx(200.0)
+
+
+def test_too_near_view_fades_to_2d_and_returns():
+    ctrl = make_ctrl_b(100.0)
+    run_capped(ctrl, lambda t: 1e9, 15.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    assert ctrl.mode == Mode.STEREO
+    # A slope fills the view: even 50 m would leave > 80% beyond the limit.
+    out, _ = run_capped(ctrl, lambda t: 1e9, 0.02, 15.0)
+    for i in range(750):
+        ctrl.set_view_cap(30.0, 30.0)
+        out = ctrl.update(15.02 + i * 0.02, 0.02, PilotInput(), perfect_states(out))
+    assert out.mode == Mode.NEAR_2D and out.stereo_alpha == 0.0
+    assert out.formation.baseline_m == pytest.approx(50.0, abs=0.5)   # flew to the minimum meanwhile
+    # Borderline (between 50 and 60 m): stays 2D (hysteresis).
+    for i in range(500):
+        ctrl.set_view_cap(55.0, 55.0)
+        out = ctrl.update(30.02 + i * 0.02, 0.02, PilotInput(), perfect_states(out))
+    assert out.mode == Mode.NEAR_2D
+    # Clear: back to stereo through settling, without recalibrating.
+    modes = []
+    for i in range(1000):
+        ctrl.set_view_cap(1e9, 1e9)
+        out = ctrl.update(40.02 + i * 0.02, 0.02, PilotInput(), perfect_states(out))
+        modes.append(out.mode)
+    assert out.mode == Mode.STEREO and Mode.CALIBRATING not in modes
+    # ...and widens back live (slowly) toward the pilot's 100 m.
+    assert 50.0 < out.formation.baseline_m < 100.0 and ctrl.baseline_target == 100.0
+
+
+def test_too_near_blocks_stereo_after_a_maneuver():
+    ctrl = make_ctrl_b(50.0)
+    out = None
+    for i in range(1500):
+        ctrl.set_view_cap(30.0, 30.0)
+        states = perfect_states(out) if out else (VehicleState(ctrl.launch[0].copy(), np.zeros(3)),
+                                                   VehicleState(ctrl.launch[1].copy(), np.zeros(3)))
+        out = ctrl.update(i * 0.02, 0.02, PilotInput(start=i == 0), states)
+        assert out.stereo_alpha == 0.0
+    assert out.mode == Mode.NEAR_2D
+
+
+def test_view_cap_reaches_the_minimum_baseline_despite_deadband():
+    ctrl = make_ctrl_b(100.0)
+    run_capped(ctrl, lambda t: 1e9, 15.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    run_capped(ctrl, lambda t: 30.0, 60.0, 15.0)   # below the minimum: goal is the minimum
+    assert ctrl.mode == Mode.STEREO
+    assert ctrl.formation.baseline_m == pytest.approx(ctrl.cfg.baseline_min_m, abs=0.1)

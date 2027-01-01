@@ -29,6 +29,14 @@ class ControllerConfig:
     view_cap_grow_rate_mps: float = 1.0   # how fast the cap may rise
     view_cap_shrink_rate_mps: float = 3.0 # live narrowing rate in stereo
     view_cap_deadband_m: float = 2.0      # don't narrow for less than this
+    # Too near even at the minimum baseline: when more than near_2d_masked_frac of the frame
+    # would be beyond the comfort limit at baseline_min_m, stereo is pointless. Fade to 2D
+    # (mode NEAR_2D) and come back once the view has been clear for near_2d_resume_s.
+    near_2d: bool = True
+    near_2d_masked_frac: float = 0.8
+    near_2d_resume_factor: float = 1.2    # clear = cap at that fraction > factor * baseline_min_m
+    near_2d_resume_s: float = 3.0
+    near_2d_tau_s: float = 1.0
 
     # Stereo fades
     fade_s: float = 0.6

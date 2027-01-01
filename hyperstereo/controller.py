@@ -9,6 +9,8 @@ Mode flow:
     IDLE --start--> ASSEMBLING --> CALIBRATING --> SETTLING --> FADING_IN --> STEREO
     STEREO --rotate / large baseline change--> FADING_OUT --> TRANSIT --> CALIBRATING ...
     STEREO --recover--> FADING_OUT --> RECOVERING --> LANDED
+    STEREO / FADING_IN --view too near even at the minimum baseline--> FADING_OUT --> NEAR_2D
+    SETTLING --view too near--> NEAR_2D --view clear for a few seconds--> FADING_IN
     any airborne mode --safety--> HOLD --resume--> ASSEMBLING (from current positions)
 
 Rotation is flown as an arc around the formation center so the two drones stay on
@@ -42,9 +44,11 @@ class Mode(str, Enum):
     LANDED = "LANDED"
     HOLD = "HOLD"
     CALIBRATING = "CALIBRATING"
+    NEAR_2D = "NEAR_2D"             # 2D because the view is too near for stereo at any baseline
 
 
-FORMATION_MODES = {Mode.CALIBRATING, Mode.SETTLING, Mode.FADING_IN, Mode.STEREO, Mode.FADING_OUT, Mode.TRANSIT}
+FORMATION_MODES = {Mode.CALIBRATING, Mode.SETTLING, Mode.FADING_IN, Mode.STEREO, Mode.FADING_OUT, Mode.TRANSIT,
+                   Mode.NEAR_2D}
 AIRBORNE_MODES = FORMATION_MODES | {Mode.ASSEMBLING, Mode.RECOVERING, Mode.HOLD}
 
 
@@ -95,6 +99,7 @@ class Output:
     yaw_calibrated: bool = False
     cal_count: int = 0              # increments on each successful calibration
     view_cap_m: float = float("inf")  # baseline cap from the view (filtered); inf = none
+    near_cap_m: float = float("inf")  # same at near_2d_masked_frac; below baseline_min_m -> 2D
     baseline_goal_m: float = 0.0    # min(pilot target, view cap): what the formation flies to
 
 
@@ -140,21 +145,30 @@ class FormationController:
         # Baseline cap from the view
         self.view_cap = float("inf")
         self._view_cap_meas: float | None = None
+        self.near_cap = float("inf")
+        self._near_cap_meas: float | None = None
+        self.near_clear_s = 0.0
 
     # ------------------------------------------------------------------ view cap
     # Modes in which the cameras look along the (final) heading, so the measured view is the
     # one stereo will show. During calibration the gimbals pan to sight each other.
     CAP_MODES = None  # set below the class (needs Mode members)
 
-    def set_view_cap(self, cap_m: float | None) -> None:
-        """Latest cap measured from the view (viewcap.baseline_cap); None = no measurement."""
+    def set_view_cap(self, cap_m: float | None, near_cap_m: float | None = None) -> None:
+        """Latest caps measured from the view (viewcap.baseline_cap) at view_cap_masked_frac
+        and at near_2d_masked_frac; None = no measurement."""
         self._view_cap_meas = cap_m
+        self._near_cap_meas = near_cap_m
 
     def _update_view_cap(self, dt: float) -> None:
         cfg = self.cfg
         if not cfg.view_cap:
             self.view_cap = float("inf")
             return
+        if self.mode in self.CAP_MODES and self._near_cap_meas is not None:
+            n = float(np.clip(self._near_cap_meas, 0.0, 2.0 * cfg.baseline_max_m))
+            self.near_cap = n if not np.isfinite(self.near_cap) else \
+                self.near_cap + (n - self.near_cap) * min(1.0, dt / cfg.near_2d_tau_s)
         if self._view_cap_meas is None or self.mode not in self.CAP_MODES:
             return  # hold the last value
         # Above twice the maximum baseline the value no longer matters; clip it so it stays readable.
@@ -165,6 +179,13 @@ class FormationController:
             self.view_cap += (c - self.view_cap) * min(1.0, dt / cfg.view_cap_tau_s)
         else:
             self.view_cap = min(c, self.view_cap + cfg.view_cap_grow_rate_mps * dt)
+
+    def too_near(self) -> bool:
+        """Even the minimum baseline would leave too much of the frame beyond the limit."""
+        return self.cfg.view_cap and self.cfg.near_2d and self.near_cap < self.cfg.baseline_min_m
+
+    def _view_clear(self) -> bool:
+        return self.near_cap > self.cfg.near_2d_resume_factor * self.cfg.baseline_min_m
 
     def baseline_goal(self) -> float:
         """The baseline the formation flies to: the pilot's target, capped by the view."""
@@ -332,7 +353,7 @@ class FormationController:
                 if self.mode in (Mode.STEREO, Mode.FADING_IN):
                     self.after_fade_out = Mode.TRANSIT
                     self._set_mode(Mode.FADING_OUT, "maneuver requested")
-                elif self.mode in (Mode.SETTLING, Mode.CALIBRATING):
+                elif self.mode in (Mode.SETTLING, Mode.CALIBRATING, Mode.NEAR_2D):
                     self._set_mode(Mode.TRANSIT, "maneuver requested")
 
         # ---- virtual-vehicle translation
@@ -355,7 +376,10 @@ class FormationController:
             # narrower baseline only reduces disparity, and the yaw calibration doesn't depend
             # on it (the drones move along the line between them).
             goal = self.baseline_goal()
-            if goal < f.baseline_m - cfg.view_cap_deadband_m and self.view_cap < f.baseline_m:
+            # The deadband stops noise from making it hunt, but at the minimum baseline go all
+            # the way: the too-near check assumes the minimum is what's being flown.
+            at_min = goal < cfg.baseline_min_m + cfg.view_cap_deadband_m and goal < f.baseline_m
+            if (goal < f.baseline_m - cfg.view_cap_deadband_m or at_min) and self.view_cap < f.baseline_m:
                 f = f.moved(baseline_m=step_toward(f.baseline_m, goal, cfg.view_cap_shrink_rate_mps * dt))
             elif goal < f.baseline_m and self.view_cap < f.baseline_m:
                 pass  # within the deadband: hold
@@ -381,6 +405,20 @@ class FormationController:
                 self._arrived("maneuver complete")
         elif self.mode == Mode.CALIBRATING:
             self._calibrate_step(dt, states)
+        elif self.mode == Mode.NEAR_2D:
+            # 2D; the pilot keeps flying. Fly to the capped baseline meanwhile (stereo is off),
+            # and go back to stereo once the view has been clear for a few seconds. Heading and
+            # gimbals never changed, so there's nothing to settle or recalibrate: fade straight
+            # in once the baseline is where it should be. (Settling would also wait for the
+            # drones to stop lagging their slots, which they never do while the pilot flies.)
+            goal = self.baseline_goal()
+            f = f.moved(baseline_m=step_toward(f.baseline_m, goal, cfg.baseline_rate_mps * dt))
+            self.near_clear_s = self.near_clear_s + dt if self._view_clear() else 0.0
+            if self.near_clear_s >= cfg.near_2d_resume_s and f.baseline_m == goal:
+                self._set_mode(Mode.FADING_IN, "view clear")
+        elif self.mode == Mode.SETTLING and self.too_near():
+            self.near_clear_s = 0.0
+            self._set_mode(Mode.NEAR_2D, "view too near for stereo")
         elif self.mode == Mode.SETTLING:
             if self._settled(states, stereo_ok):
                 self.settle_timer += dt
@@ -395,6 +433,10 @@ class FormationController:
                 self.alpha = min(1.0, self.alpha + dt / cfg.fade_s)
                 if self.alpha == 1.0:
                     self._set_mode(Mode.STEREO)
+        if self.mode in (Mode.STEREO, Mode.FADING_IN) and self.too_near():
+            self.after_fade_out = Mode.NEAR_2D
+            self.near_clear_s = 0.0
+            self._set_mode(Mode.FADING_OUT, "view too near for stereo")
         if (self.mode == Mode.STEREO and cfg.calibrate and cfg.calib_interval_s > 0
                 and self.t - self.last_cal_t > cfg.calib_interval_s):
             self.after_fade_out = Mode.CALIBRATING
@@ -422,7 +464,8 @@ class FormationController:
                       mono_source=self.mono_source, formation=self.formation, land_now=land_now,
                       events=self._drain_events(), yaw_corr_deg=tuple(float(c) for c in self.yaw_corr),
                       yaw_calibrated=self.yaw_calibrated, cal_count=self.cal_count,
-                      view_cap_m=self.view_cap, baseline_goal_m=self.baseline_goal())
+                      view_cap_m=self.view_cap, baseline_goal_m=self.baseline_goal(),
+                      near_cap_m=self.near_cap)
 
     def _setpoints(self, states) -> tuple[Setpoint, Setpoint]:
         f = self.formation
@@ -454,4 +497,4 @@ class FormationController:
 
 
 FormationController.CAP_MODES = frozenset({Mode.TRANSIT, Mode.SETTLING, Mode.FADING_IN, Mode.STEREO,
-                                           Mode.FADING_OUT})
+                                           Mode.FADING_OUT, Mode.NEAR_2D})

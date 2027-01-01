@@ -208,6 +208,12 @@ So with the tracker the limit is the calibration residual plus drift during the
 reference window, not drift over the whole segment. Rarely, with very fast drift, that
 can still exceed the margin by about 0.1°.
 
+**Re-anchoring after baseline changes (added with the 2D fallback).** Narrowing live
+from 100 to 50 m toward a slope on SITL, the tracker's error grew from about 0.1° to 0.8°
+(287 divergent frames, worst 0.53°). It re-uses depths measured at the wider baseline and
+adds points using its own estimate. It now starts a new reference whenever the baseline has
+changed by 10% (`--track-rebase`): 8 frames, worst 0.14°. Details in `baseline-cap.md`.
+
 Not yet exercised: views with few distant features (sky plus nearby ground only), where
 the cloud covers less of the frame.
 

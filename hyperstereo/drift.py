@@ -39,7 +39,7 @@ from .stereo import Convergence, RectifyResult, auto_convergence, calib_margin_p
 class DriftTracker:
     def __init__(self, K: np.ndarray, angle_tol_deg: float = 0.3, k: int = 4, min_disp_px: float = 0.3,
                  max_range_m: float = 30000.0, refresh_frac: float = 0.5, max_points: int = 20000,
-                 ref_window_s: float = 2.0):
+                 ref_window_s: float = 2.0, rebase_frac: float = 0.1):
         self.K = K
         self.tol = 2.0 * np.sin(np.radians(angle_tol_deg) / 2.0)  # chord length on the unit sphere
         self.k = k
@@ -48,11 +48,17 @@ class DriftTracker:
         self.refresh_frac = refresh_frac
         self.max_points = max_points
         self.ref_window_s = ref_window_s
+        # Re-anchor on the calibration once the baseline has changed by this fraction since the
+        # reference. Depths triangulated at one baseline and reused at a much narrower one build
+        # up a yaw bias (SITL, 100 -> 50 m toward a slope: 0.8 deg); the calibration alone holds
+        # far better over the minutes involved. 0 = never.
+        self.rebase_frac = rebase_frac
         self.reset()
 
     def reset(self) -> None:
         self.cloud = np.zeros((0, 3))
         self.t0: float | None = None
+        self.ref_baseline: float | None = None
         self.yaw_deg = 0.0          # current right-vs-left yaw estimate (camera y axis)
 
     @property
@@ -101,8 +107,12 @@ class DriftTracker:
         """Convergence for one calibrated stereo frame at time t. The rectifier must have run
         with its yaw held at self.yaw_deg."""
         K = self.K
+        if (self.rebase_frac > 0 and self.ref_baseline is not None
+                and abs(baseline_m / self.ref_baseline - 1.0) > self.rebase_frac):
+            self.reset()
         if self.t0 is None:
             self.t0 = t
+            self.ref_baseline = baseline_m
         if t - self.t0 < self.ref_window_s or not self.has_reference:
             # Reference window: trust the calibration and collect the cloud.
             self.yaw_deg = 0.0

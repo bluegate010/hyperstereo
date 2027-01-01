@@ -122,7 +122,8 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
             b_est = float(np.linalg.norm(states[0].pos - states[1].pos))
             disp = sensor.disparities(c0.pos, cam_rotation(c0.yaw_deg, c0.pitch_deg, c0.roll_deg), c1.pos)
             cap_meas = baseline_cap(disp, b_est, cfg.camera.width, cfg.comfort, cfg.controller.view_cap_masked_frac)
-            ctrl.set_view_cap(cap_meas)
+            near_meas = baseline_cap(disp, b_est, cfg.camera.width, cfg.comfort, cfg.controller.near_2d_masked_frac)
+            ctrl.set_view_cap(cap_meas, near_meas)
         out = ctrl.update(t, dt, pilot, states)
         events += out.events
         backend.step(dt, out.left, out.right)
@@ -145,6 +146,7 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
             "baseline_goal": round(out.baseline_goal_m, 2),
             "view_cap": round(out.view_cap_m, 2) if np.isfinite(out.view_cap_m) else "",
             "view_cap_meas": round(cap_meas, 1) if np.isfinite(cap_meas) else "",
+            "near_cap": round(out.near_cap_m, 1) if np.isfinite(out.near_cap_m) else "",
         })
         if frame_fps > 0 and t >= next_frame and out.mode in (FORMATION_MODES | {Mode.HOLD}):
             next_frame = t + 1.0 / frame_fps
@@ -219,7 +221,7 @@ def summarize_flight(rows: list[dict], events: list[str], cfg: Config) -> dict:
 _W: dict = {}
 
 
-def _worker_init(cfg_dict, yaw_ref="track", track_ref_s=2.0, mask="stereo"):
+def _worker_init(cfg_dict, yaw_ref="track", track_ref_s=2.0, mask="stereo", track_rebase=0.1):
     from .camera import intrinsics
     from .stereo import FeatureRectifier, make_dem_depth_fn
     from .terrain import Terrain
@@ -232,7 +234,7 @@ def _worker_init(cfg_dict, yaw_ref="track", track_ref_s=2.0, mask="stereo"):
     _W["dem"] = make_dem_depth_fn(_W["T"]) if yaw_ref == "dem" else None
     _W["rect"] = FeatureRectifier(_W["K"])
     from .drift import DriftTracker
-    _W["track"] = DriftTracker(_W["K"], ref_window_s=track_ref_s)
+    _W["track"] = DriftTracker(_W["K"], ref_window_s=track_ref_s, rebase_frac=track_rebase)
 
 
 def _render_chunk(args):
@@ -302,7 +304,7 @@ def _hud(frame, W, fr, res, conv):
 
 
 def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str = "track",
-                  track_ref_s: float = 2.0, mask: str = "stereo") -> list[dict]:
+                  track_ref_s: float = 2.0, mask: str = "stereo", track_rebase: float = 0.1) -> list[dict]:
     outdir.mkdir(parents=True, exist_ok=True)
     items = list(enumerate(frames))
     n = max(1, workers)
@@ -319,7 +321,7 @@ def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str 
         min(bins, key=len).extend(g)
     chunks = [(sorted(b, key=lambda x: x[0]), str(outdir)) for b in bins if b]
     cfg_dict = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
-    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref, track_ref_s, mask)) as ex:
+    with ProcessPoolExecutor(n, initializer=_worker_init, initargs=(cfg_dict, yaw_ref, track_ref_s, mask, track_rebase)) as ex:
         out = [r for chunk in ex.map(_render_chunk, chunks) for r in chunk]
     return sorted(out, key=lambda r: r["idx"])
 
@@ -368,6 +370,9 @@ def main(argv=None):
     ap.add_argument("--no-calib", action="store_true", help="skip the in-flight yaw calibration step")
     ap.add_argument("--mask", choices=("stereo", "flat"), default="stereo",
                     help="stereo: mask from the pair's own disparity; flat: flat ground at height above launch")
+    ap.add_argument("--track-rebase", type=float, default=0.1,
+                    help="re-anchor the drift tracker on the calibration when the baseline has changed "
+                         "by this fraction since its reference (0 = never)")
     ap.add_argument("--track-ref", type=float, default=2.0,
                     help="drift tracker: seconds after calibration used to build the reference cloud")
     ap.add_argument("--compass-drift", type=float, default=None,
@@ -377,6 +382,8 @@ def main(argv=None):
                          "(<out>/<scenario>/flight.pkl), e.g. to compare --yaw-ref on one SITL flight")
     ap.add_argument("--sitl", action="store_true", help="fly two ArduPilot SITL instances instead of the built-in sim")
     ap.add_argument("--no-view-cap", action="store_true", help="don't cap the baseline from the view (R4)")
+    ap.add_argument("--no-near-2d", action="store_true",
+                    help="stay in stereo even when the view is too near at the minimum baseline")
     ap.add_argument("--view-cap-frac", type=float, default=None,
                     help="view cap: max fraction of the frame beyond the comfort limit (default 0.6)")
 
@@ -395,6 +402,8 @@ def main(argv=None):
         cfg.controller.calibrate = False
     if a.no_view_cap:
         cfg.controller.view_cap = False
+    if a.no_near_2d:
+        cfg.controller.near_2d = False
     if a.view_cap_frac is not None:
         cfg.controller.view_cap_masked_frac = a.view_cap_frac
     if a.compass_drift is not None:
@@ -432,7 +441,7 @@ def main(argv=None):
         fdir = out / "frames"
         if fdir.exists():
             shutil.rmtree(fdir)
-        fm = render_frames(frames, cfg, fdir, a.workers, a.yaw_ref, a.track_ref, a.mask)
+        fm = render_frames(frames, cfg, fdir, a.workers, a.yaw_ref, a.track_ref, a.mask, a.track_rebase)
         with open(out / "frames.csv", "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=list(fm[0]))
             w.writeheader()
