@@ -37,6 +37,19 @@ class ControllerConfig:
     near_2d_resume_factor: float = 1.2    # clear = cap at that fraction > factor * baseline_min_m
     near_2d_resume_s: float = 3.0
     near_2d_tau_s: float = 1.0
+    # Speed leash: when a drone trails its slot by more than speed_leash_soft_m along the
+    # direction of travel (headwind, weak battery, a slow autopilot), the pilot's horizontal
+    # speed is scaled down, to zero at speed_leash_hard_m. So the formation moves no faster
+    # than the drones can fly, and they never fall hundreds of metres behind. SITL trails a
+    # steady ~15 m at 6 m/s in calm air.
+    speed_leash: bool = True
+    speed_leash_soft_m: float = 25.0
+    speed_leash_hard_m: float = 40.0
+    # The leash alone holds the drones at their top speed, leaving nothing for sideways moves
+    # (live narrowing then lagged 12 m on SITL). So on engaging it also caps the formation at
+    # this fraction of the drones' achieved speed, and lets the cap creep back up while they keep up.
+    speed_headroom: float = 0.85
+    speed_relax_mps2: float = 0.01
 
     # Stereo fades
     fade_s: float = 0.6

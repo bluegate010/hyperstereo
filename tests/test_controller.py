@@ -331,3 +331,63 @@ def test_view_cap_reaches_the_minimum_baseline_despite_deadband():
     run_capped(ctrl, lambda t: 30.0, 60.0, 15.0)   # below the minimum: goal is the minimum
     assert ctrl.mode == Mode.STEREO
     assert ctrl.formation.baseline_m == pytest.approx(ctrl.cfg.baseline_min_m, abs=0.1)
+
+
+def _fly_slow_drones(ctrl, vmax, seconds, t0):
+    """Drones that chase their setpoints at no more than vmax m/s (a headwind)."""
+    out = None
+    states = None
+    events = []
+    for i in range(int(seconds / 0.02)):
+        if out is None:
+            out, _ = run_capped(ctrl, lambda t: 1e9, 0.02, t0)
+            states = perfect_states(out)
+        out = ctrl.update(t0 + i * 0.02, 0.02, PilotInput(v_forward=6.0), states)
+        events += out.events
+        new = []
+        for st, sp in zip(states, (out.left, out.right)):
+            d = sp.pos - st.pos
+            n = np.linalg.norm(d)
+            step = d if n <= vmax * 0.02 else d / n * vmax * 0.02
+            new.append(VehicleState(pos=st.pos + step, vel=step / 0.02, cam_yaw_deg=sp.gimbal_yaw_deg,
+                                    cam_pitch_deg=sp.gimbal_pitch_deg))
+        states = tuple(new)
+    return out, events
+
+
+def test_speed_leash_keeps_the_formation_with_slow_drones():
+    ctrl = make_ctrl_b(100.0)
+    run_capped(ctrl, lambda t: 1e9, 15.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    assert ctrl.mode == Mode.STEREO
+    c0 = ctrl.formation.center.copy()
+    out, events = _fly_slow_drones(ctrl, 4.0, 200.0, 15.0)
+    assert out.lag_m < ctrl.cfg.speed_leash_hard_m
+    assert 0.5 < out.speed_frac < 0.8                 # ~4 of the pilot's 6 m/s
+    assert any("speed limited" in e for e in events)
+    assert np.linalg.norm(ctrl.formation.center - c0)[()] == pytest.approx(800.0, rel=0.05)
+    assert out.mode == Mode.STEREO
+
+
+def test_speed_leash_leaves_fast_drones_alone():
+    ctrl = make_ctrl_b(100.0)
+    run_capped(ctrl, lambda t: 1e9, 15.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    out, events = _fly_slow_drones(ctrl, 10.0, 60.0, 15.0)
+    assert out.speed_frac == 1.0 and not any("speed limited" in e for e in events)
+
+
+def test_speed_leash_off():
+    ctrl = make_ctrl_b(100.0)
+    ctrl.cfg.speed_leash = False
+    run_capped(ctrl, lambda t: 1e9, 15.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    out, _ = _fly_slow_drones(ctrl, 4.0, 100.0, 15.0)
+    assert out.speed_frac == 1.0 and out.lag_m > 150.0
+
+
+def test_speed_ceiling_is_dropped_when_flying_another_way():
+    ctrl = make_ctrl_b(100.0)
+    run_capped(ctrl, lambda t: 1e9, 15.0, 0.0, lambda t: PilotInput(start=t < 0.05))
+    _fly_slow_drones(ctrl, 4.0, 60.0, 15.0)
+    assert np.isfinite(ctrl.speed_ceiling)
+    states = perfect_states(ctrl.update(75.0, 0.02, PilotInput(), perfect_states(run_capped(ctrl, lambda t: 1e9, 0.02, 75.0)[0])))
+    out = ctrl.update(75.04, 0.02, PilotInput(v_forward=-6.0), states)
+    assert not np.isfinite(ctrl.speed_ceiling) and out.speed_frac == 1.0

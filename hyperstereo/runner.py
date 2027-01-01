@@ -147,6 +147,7 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
             "view_cap": round(out.view_cap_m, 2) if np.isfinite(out.view_cap_m) else "",
             "view_cap_meas": round(cap_meas, 1) if np.isfinite(cap_meas) else "",
             "near_cap": round(out.near_cap_m, 1) if np.isfinite(out.near_cap_m) else "",
+            "speed_frac": round(out.speed_frac, 3), "lag": round(out.lag_m, 2),
         })
         if frame_fps > 0 and t >= next_frame and out.mode in (FORMATION_MODES | {Mode.HOLD}):
             next_frame = t + 1.0 / frame_fps
@@ -184,6 +185,8 @@ def summarize_flight(rows: list[dict], events: list[str], cfg: Config) -> dict:
         "min_separation_airborne_m": float(min((r["sep_true"] for r in rows
                                                  if min(r["l_z"], r["r_z"]) > 2.0), default=np.nan)),
         "holds": sum("-> HOLD" in e for e in events),
+        "lag_max_m": float(max((r["lag"] for r in rows), default=0.0)),
+        "speed_limited_s": float(sum(r["speed_frac"] < 0.99 for r in rows) * dt),
     }
     if stereo.any():
         bcmd = np.array([r["baseline_cmd"] for r in rows])[stereo]
@@ -384,6 +387,8 @@ def main(argv=None):
     ap.add_argument("--no-view-cap", action="store_true", help="don't cap the baseline from the view (R4)")
     ap.add_argument("--no-near-2d", action="store_true",
                     help="stay in stereo even when the view is too near at the minimum baseline")
+    ap.add_argument("--no-speed-leash", action="store_true",
+                    help="don't slow the formation when the drones fall behind their slots")
     ap.add_argument("--view-cap-frac", type=float, default=None,
                     help="view cap: max fraction of the frame beyond the comfort limit (default 0.6)")
 
@@ -404,6 +409,8 @@ def main(argv=None):
         cfg.controller.view_cap = False
     if a.no_near_2d:
         cfg.controller.near_2d = False
+    if a.no_speed_leash:
+        cfg.controller.speed_leash = False
     if a.view_cap_frac is not None:
         cfg.controller.view_cap_masked_frac = a.view_cap_frac
     if a.compass_drift is not None:

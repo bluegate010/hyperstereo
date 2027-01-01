@@ -327,6 +327,7 @@ class LiveSession:
             "mode": out.mode.value, "alpha": out.stereo_alpha, "mono": out.mono_source,
             "heading": f.heading_deg, "baseline": f.baseline_m, "baseline_target": self.ctrl.baseline_target,
             "view_cap": out.view_cap_m if math.isfinite(out.view_cap_m) else None,
+            "speed_frac": out.speed_frac, "lag": out.lag_m,
             "sep": float(np.linalg.norm(pl - pr)), "agl": agl, "view_pitch": self.ctrl.view_pitch,
             "cams": [{"pos": c.pos.tolist(), "R": R.T.flatten().tolist()} for c, R in zip(cams, Rs)],
             "right_rect_R": R_right_rect.T.flatten().tolist(),
@@ -448,6 +449,8 @@ def main(argv=None):
     ap.add_argument("--no-view-cap", action="store_true", help="don't cap the baseline from the view (R4)")
     ap.add_argument("--no-near-2d", action="store_true",
                     help="stay in stereo even when the view is too near at the minimum baseline")
+    ap.add_argument("--no-speed-leash", action="store_true",
+                    help="don't slow the formation when the drones fall behind their slots")
     ap.add_argument("--mask-check", action="store_true",
                     help="score every live stereo mask against ground truth (GET /maskstats)")
     a = ap.parse_args(argv)
@@ -470,6 +473,8 @@ def main(argv=None):
         cfg.controller.view_cap = False
     if a.no_near_2d:
         cfg.controller.near_2d = False
+    if a.no_speed_leash:
+        cfg.controller.speed_leash = False
     print("generating terrain...")
     T = Terrain.generate()
     session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T, a.mask)

@@ -98,7 +98,7 @@ How to run everything is in `README.md`.
 
 | Gap | Impact | Fix (see roadmap) |
 |---|---|---|
-| Pilot speed isn't limited by wind | Flying 6 m/s into a 6 m/s wind, ArduCopter SITL manages 4.6 m/s and the drones fall hundreds of metres behind their slots (the built-in sim has no airspeed limit) | Limit the formation's speed from the drones' achieved ground speed, or warn the pilot |
+| Built-in sim has no airspeed limit | Drones in the built-in sim fly 6 m/s into any wind; only SITL shows the speed leash working | Add a max airspeed to the sim's vehicle model |
 | Drift tracker runs only in the offline pipeline | Not in the live viewer or a real-time path yet; untested on views with few distant features | Port to companion computer |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
 | Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
@@ -168,6 +168,14 @@ How to run everything is in `README.md`.
   drift tracker building up a yaw bias after the live narrowing (up to 0.53°). It now
   re-anchors on the calibration whenever the baseline changes by 10%: worst 0.14°.
   Details: `docs/baseline-cap.md`.
+- **Speed leash. Done, checked on SITL** (on by default, `--no-speed-leash`). When a drone
+  trails its slot by more than 25 m along the direction of travel (headwind, weak battery),
+  the formation slows, to a stop at 40 m. It also caps the speed at 85% of what the drones
+  achieve, creeping back up at 0.01 m/s², and pinned while the baseline changes, so they keep
+  spare speed for sideways moves. The HUD shows `SPEED n%`. SITL, 6 m/s into a 6 m/s wind:
+  the drones fell 559 m behind before, now at most 25 m; separation error in stereo was up
+  to 48 m before, now 1.6 m. Into the wind they fly 4.2 m/s (4.6 m/s flat out).
+  Details: `docs/speed-leash.md`.
 
 ### Pipeline improvements
 

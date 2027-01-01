@@ -101,6 +101,8 @@ class Output:
     view_cap_m: float = float("inf")  # baseline cap from the view (filtered); inf = none
     near_cap_m: float = float("inf")  # same at near_2d_masked_frac; below baseline_min_m -> 2D
     baseline_goal_m: float = 0.0    # min(pilot target, view cap): what the formation flies to
+    speed_frac: float = 1.0         # pilot speed actually flown (1 = unlimited; < 1 = leash)
+    lag_m: float = 0.0              # worst drone lag behind its slot along the direction of travel
 
 
 def _bearing(frm: np.ndarray, to: np.ndarray) -> float:
@@ -124,6 +126,14 @@ class FormationController:
         self.alpha = 0.0
         self.view_pitch = cfg.view_pitch_deg
         self.center_vel = np.zeros(3)
+        self.speed_frac = 1.0
+        self.lag_m = 0.0
+        self._leash_on = False
+        self.speed_ceiling = float("inf")
+        self._ceiling_dir = np.zeros(2)
+        self._v_ach = 0.0   # smoothed along-track speed: drones achieved / formation flew
+        self._v_cmd = 0.0
+        self._b_changing = False
         self.rotate_remaining = 0.0
         self.baseline_target = self.formation.baseline_m
         self.after_fade_out: Mode = Mode.TRANSIT
@@ -186,6 +196,57 @@ class FormationController:
 
     def _view_clear(self) -> bool:
         return self.near_cap > self.cfg.near_2d_resume_factor * self.cfg.baseline_min_m
+
+    def _leash(self, v: np.ndarray, hs: float, states, dt: float) -> None:
+        """Scale the pilot's horizontal velocity v (in place) so the formation doesn't run away
+        from drones that can't keep up."""
+        cfg = self.cfg
+        self.lag_m = 0.0
+        if hs > 0.1:
+            u = v[:2] / hs
+            self.lag_m = max(float(np.dot((slot - st.pos)[:2], u))
+                             for st, slot in zip(states, self.formation.slots()))
+        k = 1.0
+        if hs > 0.1 and np.isfinite(self.speed_ceiling) and np.dot(u, self._ceiling_dir) < np.cos(np.radians(45)):
+            self.speed_ceiling = float("inf")   # measured for another direction (e.g. into the wind)
+        if hs > 0.1:
+            a = min(1.0, dt / 2.0)
+            self._v_ach += (float(np.mean([np.dot(st.vel[:2], u) for st in states])) - self._v_ach) * a
+            self._v_cmd += (float(np.dot(self.center_vel[:2], u)) - self._v_cmd) * a
+        saturated = False
+        if cfg.speed_leash and hs > 0.1:
+            k = float(np.clip((cfg.speed_leash_hard_m - self.lag_m)
+                              / (cfg.speed_leash_hard_m - cfg.speed_leash_soft_m), 0.0, 1.0))
+            # Drones at their limit: first seen as lag past the soft leash, and once a cap
+            # exists, as the drones flying slower than the formation while near the cap (so a
+            # relaxed cap that has crept past their limit is caught in seconds, not after 25 m).
+            saturated = k < 1.0 or (np.isfinite(self.speed_ceiling) and self._v_cmd - self._v_ach > 0.15
+                                    and self._v_ach > 0.8 * self.speed_ceiling)
+        # The baseline is moving (live narrowing or widening): the drones need spare speed for
+        # the sideways move. On the start of a change pin the cap below what they're making
+        # (once: pinning every tick would ratchet it down), then hold it until the change ends.
+        changing = abs(self.baseline_goal() - self.formation.baseline_m) > cfg.view_cap_deadband_m
+        if changing and not self._b_changing and cfg.speed_leash and hs > 0.1 and np.isfinite(self.speed_ceiling):
+            saturated = True
+        self._b_changing = changing
+        hold = changing and np.isfinite(self.speed_ceiling)
+        if saturated:
+            self.speed_ceiling = min(self.speed_ceiling, max(0.5, cfg.speed_headroom * self._v_ach))
+            self._ceiling_dir = u
+        if not saturated and not hold and np.isfinite(self.speed_ceiling):
+            self.speed_ceiling += cfg.speed_relax_mps2 * dt
+            if self.speed_ceiling >= self.MAX_CENTER_SPEED:
+                self.speed_ceiling = float("inf")
+        scale = k * (min(1.0, self.speed_ceiling / hs) if hs > 0.1 else 1.0)
+        v[:2] *= scale
+        self.speed_frac = scale if cfg.speed_leash else 1.0
+        if not self._leash_on and scale < 0.9:
+            self._leash_on = True
+            self._events.append(f"{self.t:7.2f}s speed limited to {hs * scale:.1f} m/s: drones can't keep up "
+                                f"({self.lag_m:.0f} m behind their slots)")
+        elif self._leash_on and (scale >= 0.99 or hs <= 0.1):
+            self._leash_on = False
+            self._events.append(f"{self.t:7.2f}s speed limit cleared")
 
     def baseline_goal(self) -> float:
         """The baseline the formation flies to: the pilot's target, capped by the view."""
@@ -362,6 +423,8 @@ class FormationController:
             hs = np.linalg.norm(v[:2])
             if hs > self.MAX_CENTER_SPEED:
                 v *= self.MAX_CENTER_SPEED / hs
+                hs = self.MAX_CENTER_SPEED
+            self._leash(v, hs, states, dt)
             v[2] = float(np.clip(pilot.v_up, -2.0, 2.0))
             c = f.center + v * dt
             c[2] = float(np.clip(c[2], *self.ALT_LIMITS))
@@ -465,7 +528,7 @@ class FormationController:
                       events=self._drain_events(), yaw_corr_deg=tuple(float(c) for c in self.yaw_corr),
                       yaw_calibrated=self.yaw_calibrated, cal_count=self.cal_count,
                       view_cap_m=self.view_cap, baseline_goal_m=self.baseline_goal(),
-                      near_cap_m=self.near_cap)
+                      near_cap_m=self.near_cap, speed_frac=self.speed_frac, lag_m=self.lag_m)
 
     def _setpoints(self, states) -> tuple[Setpoint, Setpoint]:
         f = self.formation
