@@ -138,7 +138,10 @@ class SimConfig:
     max_h_speed_mps: float = 12.0
     max_v_speed_mps: float = 3.0
     max_accel_mps2: float = 4.0
-    drag_coeff: float = 0.25              # 1/s, linear airframe drag
+    # Quadratic airframe drag, sized so full horizontal thrust (max_accel) holds this airspeed.
+    # 15 m/s is typical of camera drones; ArduCopter SITL's default quad manages about 10.5
+    # (--max-airspeed 10.5 to match it). The old linear drag allowed 16 m/s at any speed.
+    max_airspeed_mps: float = 15.0
     launch_positions: tuple[tuple[float, float, float], tuple[float, float, float]] = (
         (0.0, -5.0, 0.0), (0.0, 5.0, 0.0))
 

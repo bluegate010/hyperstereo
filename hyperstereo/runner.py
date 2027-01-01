@@ -44,12 +44,13 @@ class Scenario:
     baseline_m: float
     duration_s: float
     events: list[dict]
+    wind_mps: float | None = None   # mean wind from the west; None = SimConfig default (6 m/s)
 
     @classmethod
     def load(cls, path: str | Path) -> "Scenario":
         d = json.loads(Path(path).read_text())
         return cls(d.get("name", Path(path).stem), d.get("heading_deg", 0.0), d.get("baseline_m", 50.0),
-                   d.get("duration_s", 300.0), sorted(d["events"], key=lambda e: e["t"]))
+                   d.get("duration_s", 300.0), sorted(d["events"], key=lambda e: e["t"]), d.get("wind_mps"))
 
 
 class Timeline:
@@ -389,6 +390,8 @@ def main(argv=None):
                     help="stay in stereo even when the view is too near at the minimum baseline")
     ap.add_argument("--no-speed-leash", action="store_true",
                     help="don't slow the formation when the drones fall behind their slots")
+    ap.add_argument("--max-airspeed", type=float, default=None,
+                    help="built-in sim: drones' top airspeed, m/s (default 15; SITL's quad ~10.5)")
     ap.add_argument("--view-cap-frac", type=float, default=None,
                     help="view cap: max fraction of the frame beyond the comfort limit (default 0.6)")
 
@@ -411,6 +414,8 @@ def main(argv=None):
         cfg.controller.near_2d = False
     if a.no_speed_leash:
         cfg.controller.speed_leash = False
+    if a.max_airspeed is not None:
+        cfg.sim.max_airspeed_mps = a.max_airspeed
     if a.view_cap_frac is not None:
         cfg.controller.view_cap_masked_frac = a.view_cap_frac
     if a.compass_drift is not None:
@@ -419,6 +424,8 @@ def main(argv=None):
         print("warning: yaw calibration needs RTK; with ~1 m GPS the bearing between the drones is "
               "only known to ~2 deg at B = 50 m. Pass --rtk.")
     scn = Scenario.load(a.scenario)
+    if scn.wind_mps is not None and a.wind is None:
+        cfg.sim.wind_mean = (0.0, scn.wind_mps, 0.0)
     out = Path(a.out) / scn.name
     out.mkdir(parents=True, exist_ok=True)
 

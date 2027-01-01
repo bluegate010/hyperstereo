@@ -124,13 +124,19 @@ class SimVehicle:
                 v_des[:2] *= cfg.max_h_speed_mps / hs
             v_des[2] = np.clip(v_des[2], -cfg.max_v_speed_mps, cfg.max_v_speed_mps)
             ev = v_des - self.v
-            self.vi = np.clip(self.vi + self.KI * ev[:2] * dt, -3.0, 3.0)
-            thrust_h = self.KV * ev[:2] + self.vi
+            vi = np.clip(self.vi + self.KI * ev[:2] * dt, -3.0, 3.0)
+            thrust_h = self.KV * ev[:2] + vi
             n = np.linalg.norm(thrust_h)
             if n > cfg.max_accel_mps2:
                 thrust_h *= cfg.max_accel_mps2 / n
+                # Anti-windup (as in ArduPilot): only let the integrator unwind while thrust is
+                # saturated. Winding further made the speed swing ±1 m/s near the airspeed limit.
+                grow = np.abs(vi) > np.abs(self.vi)
+                vi = np.where(grow, self.vi, vi)
+            self.vi = vi
             az = np.clip(self.KV * ev[2], -cfg.max_accel_mps2, cfg.max_accel_mps2)
-            drag = -cfg.drag_coeff * (self.v - wind)
+            va = self.v - wind
+            drag = -(cfg.max_accel_mps2 / cfg.max_airspeed_mps ** 2) * np.linalg.norm(va) * va
             acc = np.array([thrust_h[0], thrust_h[1], az]) + drag
             self.v = self.v + acc * dt
             self.p = self.p + self.v * dt

@@ -51,6 +51,13 @@ once a second.
 
 ## Results
 
+> **Re-rendered after the sim got an airspeed limit** (quadratic drag, see
+> `speed-leash.md`) and the tracker got re-anchoring. Ridge: worst frame needing the mask
+> 65.4% with the cap against 74.7% without, 0 divergent frames in both, B 200 → 113 → 200 m.
+> Wall (now a 3 m/s wind, set in the scenario): 2 stereo frames over 80% with the 2D
+> fallback (worst 82%, 2D from 487 to 576 s), against 75 without (worst 96%). The tables
+> below are from before those changes.
+
 The `scenarios/ridge.json` flight starts at B = 200 m heading north from launch. It flies
 2 km toward the hills that rise 2.5–3 km out (6 m/s), hovers, and flies back.
 

@@ -60,7 +60,7 @@ Options: `--rtk` (2 cm GPS; needed for yaw calibration), `--wind 10`, `--seed N`
 between the cameras; default `track`, calibration plus image-based drift tracking, which needs
 no terrain data), `--no-calib`, `--compass-drift 0.5`, `--mask stereo|flat`, `--track-ref 2` (drift tracker reference
 window, s), `--track-rebase 0.1` (start a new tracker reference when the baseline changes by
-this fraction; 0 = never), `--no-view-cap`, `--no-near-2d`, `--no-speed-leash`. Every `--render` run saves `flight.pkl`; `--replay <out>/<scenario>/flight.pkl`
+this fraction; 0 = never), `--no-view-cap`, `--no-near-2d`, `--no-speed-leash`, `--max-airspeed 15` (built-in sim drones' top airspeed; SITL's quad is ~10.5). A scenario can set `"wind_mps"` (from the west); `--wind` overrides it. Every `--render` run saves `flight.pkl`; `--replay <out>/<scenario>/flight.pkl`
 re-renders that exact flight (with a different `--out`), e.g. to compare `--yaw-ref` options on
 one SITL flight.
 

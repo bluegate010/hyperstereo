@@ -451,6 +451,8 @@ def main(argv=None):
                     help="stay in stereo even when the view is too near at the minimum baseline")
     ap.add_argument("--no-speed-leash", action="store_true",
                     help="don't slow the formation when the drones fall behind their slots")
+    ap.add_argument("--max-airspeed", type=float, default=None,
+                    help="built-in sim: drones' top airspeed, m/s (default 15; SITL's quad ~10.5)")
     ap.add_argument("--mask-check", action="store_true",
                     help="score every live stereo mask against ground truth (GET /maskstats)")
     a = ap.parse_args(argv)
@@ -475,6 +477,8 @@ def main(argv=None):
         cfg.controller.near_2d = False
     if a.no_speed_leash:
         cfg.controller.speed_leash = False
+    if a.max_airspeed is not None:
+        cfg.sim.max_airspeed_mps = a.max_airspeed
     print("generating terrain...")
     T = Terrain.generate()
     session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T, a.mask)

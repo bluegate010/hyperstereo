@@ -2,6 +2,7 @@
   "name": "wall",
   "heading_deg": 288,
   "baseline_m": 100,
+  "wind_mps": 3,
   "duration_s": 1100,
   "events": [
     {"t": 1,   "cmd": {"start": true}},

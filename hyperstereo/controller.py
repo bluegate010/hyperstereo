@@ -131,8 +131,9 @@ class FormationController:
         self._leash_on = False
         self.speed_ceiling = float("inf")
         self._ceiling_dir = np.zeros(2)
-        self._v_ach = 0.0   # smoothed along-track speed: drones achieved / formation flew
-        self._v_cmd = 0.0
+        self._v_ach = 0.0   # drones' smoothed along-track speed
+        self._v_max: float | None = None   # drones' measured top speed along _ceiling_dir
+        self._a_ach = 0.0   # smoothed along-track acceleration of the drones
         self._b_changing = False
         self.rotate_remaining = 0.0
         self.baseline_target = self.formation.baseline_m
@@ -199,52 +200,54 @@ class FormationController:
 
     def _leash(self, v: np.ndarray, hs: float, states, dt: float) -> None:
         """Scale the pilot's horizontal velocity v (in place) so the formation doesn't run away
-        from drones that can't keep up."""
+        from drones that can't keep up, and keeps them some spare speed for sideways moves."""
         cfg = self.cfg
         self.lag_m = 0.0
-        if hs > 0.1:
+        moving = hs > 0.1
+        if moving:
             u = v[:2] / hs
             self.lag_m = max(float(np.dot((slot - st.pos)[:2], u))
                              for st, slot in zip(states, self.formation.slots()))
-        k = 1.0
-        if hs > 0.1 and np.isfinite(self.speed_ceiling) and np.dot(u, self._ceiling_dir) < np.cos(np.radians(45)):
-            self.speed_ceiling = float("inf")   # measured for another direction (e.g. into the wind)
-        if hs > 0.1:
-            a = min(1.0, dt / 2.0)
+            if self._v_max is not None and np.dot(u, self._ceiling_dir) < np.cos(np.radians(45)):
+                self._v_max, self.speed_ceiling = None, float("inf")   # measured for another direction
+            # Drones' speed along track, smoothed over 10 s: gusts (σ 1.5 m/s, τ 4 s) swing it by
+            # about that much when they have little thrust to spare.
+            a = min(1.0, dt / 10.0)
+            prev = self._v_ach
             self._v_ach += (float(np.mean([np.dot(st.vel[:2], u) for st in states])) - self._v_ach) * a
-            self._v_cmd += (float(np.dot(self.center_vel[:2], u)) - self._v_cmd) * a
-        saturated = False
-        if cfg.speed_leash and hs > 0.1:
+            self._a_ach += ((self._v_ach - prev) / dt - self._a_ach) * a
+        k = 1.0
+        if cfg.speed_leash and moving:
+            # 1. Leash: past the soft lag, scale speed down, to zero at the hard lag.
             k = float(np.clip((cfg.speed_leash_hard_m - self.lag_m)
                               / (cfg.speed_leash_hard_m - cfg.speed_leash_soft_m), 0.0, 1.0))
-            # Drones at their limit: first seen as lag past the soft leash, and once a cap
-            # exists, as the drones flying slower than the formation while near the cap (so a
-            # relaxed cap that has crept past their limit is caught in seconds, not after 25 m).
-            saturated = k < 1.0 or (np.isfinite(self.speed_ceiling) and self._v_cmd - self._v_ach > 0.15
-                                    and self._v_ach > 0.8 * self.speed_ceiling)
-        # The baseline is moving (live narrowing or widening): the drones need spare speed for
-        # the sideways move. On the start of a change pin the cap below what they're making
-        # (once: pinning every tick would ratchet it down), then hold it until the change ends.
+            # 2. Top speed: that far behind, their position controllers ask for far more than
+            #    they can fly, so once their speed has levelled off it's their limit.
+            if self.lag_m > cfg.speed_leash_soft_m and abs(self._a_ach) < 0.03:
+                self._v_max = self._v_ach
+                self._ceiling_dir = u
+                self.speed_ceiling = max(0.5, cfg.speed_headroom * self._v_max)
+        # 3. Baseline changes need spare speed most: at the start of one, bring the cap back to
+        #    below the measured top speed and hold it until the change ends.
         changing = abs(self.baseline_goal() - self.formation.baseline_m) > cfg.view_cap_deadband_m
-        if changing and not self._b_changing and cfg.speed_leash and hs > 0.1 and np.isfinite(self.speed_ceiling):
-            saturated = True
+        if changing and not self._b_changing and self._v_max is not None:
+            self.speed_ceiling = min(self.speed_ceiling, max(0.5, cfg.speed_headroom * self._v_max))
         self._b_changing = changing
-        hold = changing and np.isfinite(self.speed_ceiling)
-        if saturated:
-            self.speed_ceiling = min(self.speed_ceiling, max(0.5, cfg.speed_headroom * self._v_ach))
-            self._ceiling_dir = u
-        if not saturated and not hold and np.isfinite(self.speed_ceiling):
+        # 4. Otherwise creep back up (the wind may have dropped), re-measured if they fall behind.
+        if np.isfinite(self.speed_ceiling) and not changing and self.lag_m <= cfg.speed_leash_soft_m:
             self.speed_ceiling += cfg.speed_relax_mps2 * dt
             if self.speed_ceiling >= self.MAX_CENTER_SPEED:
-                self.speed_ceiling = float("inf")
-        scale = k * (min(1.0, self.speed_ceiling / hs) if hs > 0.1 else 1.0)
+                self._v_max, self.speed_ceiling = None, float("inf")
+        scale = k * (min(1.0, self.speed_ceiling / hs) if moving else 1.0)
+        if not cfg.speed_leash:
+            scale = 1.0
         v[:2] *= scale
-        self.speed_frac = scale if cfg.speed_leash else 1.0
+        self.speed_frac = scale
         if not self._leash_on and scale < 0.9:
             self._leash_on = True
             self._events.append(f"{self.t:7.2f}s speed limited to {hs * scale:.1f} m/s: drones can't keep up "
                                 f"({self.lag_m:.0f} m behind their slots)")
-        elif self._leash_on and (scale >= 0.99 or hs <= 0.1):
+        elif self._leash_on and (scale >= 0.99 or not moving):
             self._leash_on = False
             self._events.append(f"{self.t:7.2f}s speed limit cleared")
 

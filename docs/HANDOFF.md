@@ -98,7 +98,7 @@ How to run everything is in `README.md`.
 
 | Gap | Impact | Fix (see roadmap) |
 |---|---|---|
-| Built-in sim has no airspeed limit | Drones in the built-in sim fly 6 m/s into any wind; only SITL shows the speed leash working | Add a max airspeed to the sim's vehicle model |
+| Sim airspeed (15 m/s) is a typical figure | No airframe chosen yet; SITL's quad is 10.5 m/s | Set `max_airspeed_mps` from the real drone |
 | Drift tracker runs only in the offline pipeline | Not in the live viewer or a real-time path yet; untested on views with few distant features | Port to companion computer |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
 | Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
@@ -174,7 +174,10 @@ How to run everything is in `README.md`.
   achieve, creeping back up at 0.01 m/s², and pinned while the baseline changes, so they keep
   spare speed for sideways moves. The HUD shows `SPEED n%`. SITL, 6 m/s into a 6 m/s wind:
   the drones fell 559 m behind before, now at most 25 m; separation error in stereo was up
-  to 48 m before, now 1.6 m. Into the wind they fly 4.2 m/s (4.6 m/s flat out).
+  to 48 m before, now 1.7 m. Into the wind they fly 4.4 m/s (4.6 m/s flat out). The
+  built-in sim now has an airspeed limit (quadratic drag; 15 m/s default, `--max-airspeed
+  10.5` to match SITL) and shows the same failure and fix. Sim results quoted elsewhere
+  predate this change unless noted; the tour, ridge and wall flights were re-rendered.
   Details: `docs/speed-leash.md`.
 
 ### Pipeline improvements
