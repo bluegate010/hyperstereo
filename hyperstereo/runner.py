@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import subprocess
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -90,6 +91,23 @@ def _terrain():
     return _TERRAIN
 
 
+def _pose_at(hist, t):
+    """Camera pose at time t, interpolated from (time, CameraPose) history (clamped to it)."""
+    from .sim import CameraPose
+    ts = [h[0] for h in hist]
+    if t <= ts[0]:
+        return hist[0][1]
+    if t >= ts[-1]:
+        return hist[-1][1]
+    i = int(np.searchsorted(ts, t))
+    (t0, a), (t1, b) = hist[i - 1], hist[i]
+    f = (t - t0) / (t1 - t0)
+    # Position interpolated; attitude from the nearest step, since the gimbal jitter is white
+    # per step and interpolating it would shrink it.
+    n = a if f < 0.5 else b
+    return CameraPose(a.pos + f * (b.pos - a.pos), n.yaw_deg, n.pitch_deg, n.roll_deg)
+
+
 def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
     from .camera import cam_rotation
     from .sim import SimBackend
@@ -107,6 +125,10 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
     rows, frames, events = [], [], []
     next_frame = 0.0
     landed_at = None
+    # Recent camera poses, so the right frame can be taken from earlier (frame skew, R6).
+    skew, jitter = cfg.sim.frame_skew_s, cfg.sim.frame_jitter_s
+    pose_hist: deque = deque(maxlen=max(2, int((abs(skew) + 4 * jitter) / dt) + 3))
+    skew_rng = np.random.default_rng(cfg.sim.seed + 4242)
     t = 0.0
     while t < scn.duration_s:
         pilot, faults = tl.step(t)
@@ -130,6 +152,7 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
         backend.step(dt, out.left, out.right)
         pl, pr = backend.true_positions()
         cams = backend.camera_poses()
+        pose_hist.append((t, cams[1]))
         f = out.formation
         rows.append({
             "t": round(t, 3), "mode": out.mode.value, "alpha": round(out.stereo_alpha, 3),
@@ -140,6 +163,11 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
             "err_l": round(float(np.linalg.norm(states[0].pos - out.left.pos)), 3),
             "err_r": round(float(np.linalg.norm(states[1].pos - out.right.pos)), 3),
             **{f"{n}_{a}": round(float(v), 3) for n, p in (("l", pl), ("r", pr)) for a, v in zip("xyz", p)},
+            # Autopilot estimates (position, velocity), e.g. to measure estimate lag against truth.
+            **{f"e{n}_{a}": round(float(v), 3) for n, st in (("l", states[0]), ("r", states[1]))
+               for a, v in zip("xyz", st.pos)},
+            **{f"v{n}_{a}": round(float(v), 3) for n, st in (("l", states[0]), ("r", states[1]))
+               for a, v in zip("xyz", st.vel)},
             "cam_dyaw": round(float(((cams[1].yaw_deg - cams[0].yaw_deg + 180) % 360) - 180), 3),
             "cam_dpitch": round(cams[1].pitch_deg - cams[0].pitch_deg, 3),
             "cam_droll": round(cams[1].roll_deg - cams[0].roll_deg, 3),
@@ -157,7 +185,8 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
                 "baseline_est": float(np.linalg.norm(states[0].pos - states[1].pos)),
                 "agl_est": float((states[0].pos[2] + states[1].pos[2]) / 2),
                 "heading": f.heading_deg,
-                "poses": [asdict(c) for c in cams],
+                "poses": [asdict(cams[0]), asdict(_pose_at(pose_hist, t - skew - (
+                    skew_rng.normal(0.0, jitter) if jitter > 0 else 0.0)))],
                 "est": [{"pos": s.pos.tolist(), "yaw": (s.cam_yaw_deg + c) % 360.0, "pitch": s.cam_pitch_deg,
                          "roll": s.cam_roll_deg} for s, c in zip(states, out.yaw_corr_deg)],
                 "yaw_cal": out.yaw_calibrated, "cal_count": out.cal_count,
@@ -392,6 +421,10 @@ def main(argv=None):
                     help="don't slow the formation when the drones fall behind their slots")
     ap.add_argument("--max-airspeed", type=float, default=None,
                     help="built-in sim: drones' top airspeed, m/s (default 15; SITL's quad ~10.5)")
+    ap.add_argument("--frame-skew-ms", type=float, default=0.0,
+                    help="R6: right video frame captured this much earlier than its left partner")
+    ap.add_argument("--frame-jitter-ms", type=float, default=0.0,
+                    help="R6: per-frame random skew (standard deviation), ms")
     ap.add_argument("--view-cap-frac", type=float, default=None,
                     help="view cap: max fraction of the frame beyond the comfort limit (default 0.6)")
 
@@ -418,6 +451,8 @@ def main(argv=None):
         cfg.sim.max_airspeed_mps = a.max_airspeed
     if a.view_cap_frac is not None:
         cfg.controller.view_cap_masked_frac = a.view_cap_frac
+    cfg.sim.frame_skew_s = a.frame_skew_ms / 1000.0
+    cfg.sim.frame_jitter_s = a.frame_jitter_ms / 1000.0
     if a.compass_drift is not None:
         cfg.sim.compass_drift_sigma_deg = a.compass_drift
     if cfg.controller.calibrate and not a.rtk:

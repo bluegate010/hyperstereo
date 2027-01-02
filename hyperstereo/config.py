@@ -142,6 +142,11 @@ class SimConfig:
     # 15 m/s is typical of camera drones; ArduCopter SITL's default quad manages about 10.5
     # (--max-airspeed 10.5 to match it). The old linear drag allowed 16 m/s at any speed.
     max_airspeed_mps: float = 15.0
+    # Frame sync (R6): the right video frame is captured this much earlier than the left one
+    # it's paired with (constant skew plus per-frame Gaussian jitter). The ground station
+    # doesn't know, and treats the pair as simultaneous.
+    frame_skew_s: float = 0.0
+    frame_jitter_s: float = 0.0
     launch_positions: tuple[tuple[float, float, float], tuple[float, float, float]] = (
         (0.0, -5.0, 0.0), (0.0, 5.0, 0.0))
 

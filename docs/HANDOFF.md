@@ -53,11 +53,12 @@ The project plan has six phases:
 | `hyperstereo/runner.py` | Runs a scripted scenario, with optional rendered 3D video and scoring |
 | `hyperstereo/sweep.py` | Comfort sweeps across baseline, lens and altitude |
 | `hyperstereo/live.py` + `hyperstereo/viewer/` | Real-time viewer: Python server plus a three.js browser page (gamepad or keyboard) |
-| `scenarios/*.json` | `tour`, `fault`, `sitl_short`, `b500`, `b200`, `hover200` |
+| `scenarios/*.json` | `tour`, `fault`, `sitl_short`, `b500`, `b200`, `hover200`, `ridge`, `wall`, `climb` |
 | `scripts/start_sitl.sh` | Starts two SITL instances (TCP 5760 for left, 5770 for right) |
 | `tests/` | 28 tests: controller, calibration, drift tracker, stereo pipeline, live server |
 | `docs/eval-baseline-500m.md` | Long-baseline evaluation |
 | `docs/yaw-calibration.md` | Yaw calibration without terrain data: design and results |
+| `docs/frame-sync.md` | Timing skew between the two video streams (R6) |
 
 How to run everything is in `README.md`.
 
@@ -181,8 +182,9 @@ How to run everything is in `README.md`.
 
 - **R5.** Rectifier for wide parallax: weight distant features, and reject matches whose
   disparity doesn't fit their depth. Needed for 200 m.
-- **R6.** Frame-sync model: timestamp skew between the two video streams isn't
-  simulated yet (it was assumed zero).
+- **R6.** Done (docs/frame-sync.md): a skew of up to 100 ms between the streams (or 50 ms
+  of jitter) is indistinguishable from perfect sync; 300 ms adds 0.01° of vertical error
+  while climbing. Pairing the latest frame from each stream is enough.
 - **R7.** Done: the live viewer runs the feature rectifier on the raw rendered right view,
   draws the right eye with its correction, and fades to 2D on lost lock (J knocks the
   gimbal to test it). Its frame rate is the mask's (about 10 Hz on a GPU), so lock is

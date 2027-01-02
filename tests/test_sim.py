@@ -1,3 +1,4 @@
+import pytest
 import numpy as np
 
 from hyperstereo.config import SimConfig
@@ -22,3 +23,12 @@ def test_airspeed_limit_caps_ground_speed_into_a_headwind():
     assert _ground_speed(6.0, 5000.0) > 11.0
     # Calm air: airspeed-limited at ~10.5 m/s.
     assert _ground_speed(0.0, -5000.0) == __import__("pytest").approx(10.5, abs=0.3)
+
+
+def test_frame_skew_takes_the_right_pose_from_earlier():
+    from hyperstereo.runner import _pose_at
+    from hyperstereo.sim import CameraPose
+    hist = [(0.02 * k, CameraPose(np.array([6.0 * 0.02 * k, 0.0, 100.0]), 10.0 + k, -3.0, 0.0)) for k in range(10)]
+    p = _pose_at(hist, 0.155)                # between steps 7 and 8, nearer 8
+    assert p.pos[0] == pytest.approx(0.93) and p.yaw_deg == 18.0
+    assert _pose_at(hist, -1.0).yaw_deg == 10.0 and _pose_at(hist, 9.0).yaw_deg == 19.0

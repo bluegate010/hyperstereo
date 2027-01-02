@@ -1,0 +1,14 @@
+{
+  "name": "climb",
+  "heading_deg": 0,
+  "baseline_m": 100,
+  "duration_s": 200,
+  "events": [
+    {"t": 1,   "cmd": {"start": true}},
+    {"t": 70,  "cmd": {"v_forward": 6.0, "v_up": 2.0}},
+    {"t": 85,  "cmd": {"v_forward": 6.0, "v_up": -2.0}},
+    {"t": 100, "cmd": {"v_forward": 6.0, "v_up": 0.0}},
+    {"t": 115, "cmd": {"v_forward": 0.0}},
+    {"t": 125, "cmd": {"recover": true}}
+  ]
+}
