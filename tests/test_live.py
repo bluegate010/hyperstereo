@@ -140,7 +140,41 @@ def test_mask_worker_sets_the_view_cap_from_the_stereo_mask(terrain):
     il, _ = terrain.render(pl, R, K, w, h)
     ir, _ = terrain.render(pr, R, K, w, h)
     s.mask_ctx = (100.0, B)
-    hdr = {"id": 1, "w": w, "h": h, "hfov": 60.0, "RL": R.T.tolist(), "posL": pl.tolist(), "posR": pr.tolist()}
+    hdr = {"id": 1, "w": w, "h": h, "hfov": 60.0, "RL": R.T.tolist(), "RR": R.T.tolist(),
+           "posL": pl.tolist(), "posR": pr.tolist()}
     MaskWorker(s, check=False).compute(pack(hdr, gray(il), gray(ir)))
     _, cap, near = s.mask_cap
     assert 60.0 < cap < 170.0 and cap <= near
+
+
+def test_rectifier_on_raw_frames_corrects_the_right_eye_and_reports_lock(terrain):
+    """R7: raw right frame with a gimbal error -> the correction it reports makes the right
+    camera parallel to the left; a textureless frame loses lock and stereo fades to 2D."""
+    from hyperstereo.camera import cam_rotation, intrinsics
+    from hyperstereo.geometry import right_vec
+    from hyperstereo.live import MaskWorker, pack
+    from hyperstereo.stereo import small_rotation
+    cfg = Config()
+    s = LiveSession(cfg, sitl=False, heading=0.0, baseline=100.0, terrain=terrain)
+    w, h, B = 480, 270, 100.0
+    K = intrinsics(w, h, 60.0)
+    RL = cam_rotation(0.0, -3.0, 0.0)
+    RR = RL @ small_rotation(*np.radians([0.6, 0.0, -0.8]))     # pitch and roll error, yaw calibrated
+    c = np.array([0.0, 0.0, 100.0])
+    pl, pr = c - right_vec(0.0) * B / 2, c + right_vec(0.0) * B / 2
+    gray = lambda img: np.flipud((img.mean(axis=2) * 255).clip(0, 255).astype(np.uint8))
+    il, _ = terrain.render(pl, RL, K, w, h)
+    ir, _ = terrain.render(pr, RR, K, w, h)
+    hdr = {"id": 1, "w": w, "h": h, "hfov": 60.0, "RL": RL.T.tolist(), "RR": RR.T.tolist(),
+           "posL": pl.tolist(), "posR": pr.tolist(), "raw": True, "mask": False}
+    mw = MaskWorker(s, check=False)
+    for i in range(3):
+        mw.compute(pack({**hdr, "id": i}, gray(il), gray(ir)))
+    assert s.lock_info[0]
+    err = np.degrees(np.arccos(np.clip((np.trace(RL.T @ RR @ s.rect_S.T) - 1) / 2, -1, 1)))
+    assert err < 0.15
+    good = s.rect_S.copy()
+    flat = np.full((h, w), 128, np.uint8)
+    mw.compute(pack({**hdr, "id": 9}, flat, flat))
+    assert not s.lock_info[0]
+    assert np.allclose(s.rect_S, good)   # holds the last good estimate

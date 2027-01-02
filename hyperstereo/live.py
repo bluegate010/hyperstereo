@@ -45,7 +45,7 @@ import numpy as np
 from .camera import cam_rotation, intrinsics, project
 from .config import Config
 from .controller import FormationController, Mode, PilotInput
-from .stereo import RectifyResult, ground_disparity, ground_mask_R, small_rotation, stereo_mask
+from .stereo import FeatureRectifier, RectifyResult, ground_disparity, ground_mask_R, small_rotation, stereo_mask
 from .viewcap import baseline_cap_masked
 from .terrain import Terrain
 
@@ -56,6 +56,10 @@ PITCH_RATE = 10.0    # deg/s, full trigger
 ONE_SHOT = {"rotate_deg", "baseline_delta", "start", "recover", "resume"}
 MASK_MODES = ("stereo", "flat", "off")
 MASK_CAP_MAX_AGE_S = 2.0   # use the browser masks' baseline cap while this fresh
+RECT_MAX_AGE_S = 3.0       # rectify the right eye from the browser frames while this fresh
+LOCK_GRACE_S = 0.5         # latest estimate failed and none with lock for this long: fade to 2D
+LOCK_FADE_OUT_S, LOCK_FADE_IN_S = 0.5, 1.0
+GIMBAL_KICK_DEG = 7.0      # J key (sim): knock the right gimbal to test lock loss
 MAX_MASK_PIXELS = 960 * 540
 
 
@@ -85,7 +89,10 @@ class MaskWorker:
         self.orb = cv2.ORB_create(nfeatures=400, fastThreshold=10)
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
         self.stats = {"frames": 0, "ms": [], "checked": 0, "missed": [], "over": [], "needed": [],
-                      "masked": [], "missed_flat": [], "over_flat": []}
+                      "masked": [], "missed_flat": [], "over_flat": [], "rect_frames": 0, "rect_ok": 0}
+        self.rect: FeatureRectifier | None = None
+        self.rect_key = None
+        self.rect_last = -1e9
 
     def compute(self, data: bytes) -> tuple[bytes, dict | None]:
         hdr, body = unpack(data)
@@ -97,12 +104,30 @@ class MaskWorker:
         gr = np.flipud(np.frombuffer(body[w * h:], np.uint8).reshape(h, w))
         K = intrinsics(w, h, float(hdr["hfov"]))
         RL = np.array(hdr["RL"], float).T
+        RR = np.array(hdr["RR"], float).T
         with self.session.lock:
             agl, b = self.session.mask_ctx
         cfg = self.session.cfg
-        flat = ground_mask_R(K, w, h, RL, agl, b, cfg.comfort)
+        raw = bool(hdr.get("raw"))
         with self.lock:
-            ml, mr, st = stereo_mask(gl, gr, np.eye(3), 0.0, K, cfg.comfort, flat, rect=self._features(gl, gr),
+            if raw:
+                # R7: the right frame is the raw camera view, as on hardware. Rectify it with the
+                # real feature rectifier (yaw held at 0: the gimbals are yaw-calibrated), tell the
+                # session the correction and whether it has lock, and mask in rectified coordinates.
+                res = self._rectify(gl, gr, K, w, h, float(hdr["hfov"]))
+                H = res.H
+                S = small_rotation(*np.radians(res.angles_deg))
+                RR = RR @ S.T                   # rectified right camera = what the mask assumes
+                with self.session.lock:
+                    self.session.on_rectify(res, S)
+            else:
+                res, H = self._features(gl, gr), np.eye(3)
+            if not hdr.get("mask", True):
+                ms = (time.perf_counter() - t0) * 1000
+                return pack({"id": hdr["id"], "nomask": True, "ms": round(ms, 1), "lock": bool(res.ok),
+                             "inliers": res.inliers}), None
+            flat = ground_mask_R(K, w, h, RL, agl, b, cfg.comfort)
+            ml, mr, st = stereo_mask(gl, gr, H, 0.0, K, cfg.comfort, flat, rect=res,
                                      ground_disp=ground_disparity(K, w, h, RL, agl, b))
         # Baseline cap from this mask (replaces the sim depth sensor while masks keep coming).
         b_cap = float(np.linalg.norm(np.subtract(hdr["posL"], hdr["posR"])))
@@ -117,8 +142,21 @@ class MaskWorker:
         reply = pack({"id": hdr["id"], "w": w, "h": h, "ms": round(ms, 1),
                       "valid": round(st["valid_frac"], 3)},
                      np.flipud(np.clip(ml * 255, 0, 255)), np.flipud(np.clip(mr * 255, 0, 255)))
-        job = (hdr, K, ml, flat) if self.check else None
+        job = (hdr, K, ml, flat, RR) if self.check else None
         return reply, job
+
+    def _rectify(self, gl, gr, K, w, h, hfov) -> RectifyResult:
+        key = (w, h, round(hfov, 3))
+        now = time.monotonic()
+        if self.rect is None or key != self.rect_key:
+            self.rect, self.rect_key = FeatureRectifier(K, nfeatures=800), key
+        elif now - self.rect_last > RECT_MAX_AGE_S:
+            self.rect.reset()           # frames stopped (2D, new flight): don't smooth across the gap
+        self.rect_last = now
+        res = self.rect.estimate(gl, gr, yaw_deg=0.0)
+        self.stats["rect_frames"] += 1
+        self.stats["rect_ok"] += int(res.ok)
+        return res
 
     def _features(self, gl, gr) -> RectifyResult:
         """Sparse matches to seed the mask where disparity is beyond the dense search range.
@@ -140,14 +178,14 @@ class MaskWorker:
         if not self.check_lock.acquire(blocking=False):
             return  # still scoring the previous frame
         try:
-            hdr, K, ml, flat = job
+            hdr, K, ml, flat, RR = job
             h, w = ml.shape
             Ks = []
             for i in range(2):  # the renderer shifts each eye's image for convergence
                 Ki = K.copy()
                 Ki[0, 2] += float(hdr["shift_ndc"][i]) * w / 2
                 Ks.append(Ki)
-            RL, RR = np.array(hdr["RL"], float).T, np.array(hdr["RR"], float).T
+            RL = np.array(hdr["RL"], float).T
             pL, pR = np.array(hdr["posL"], float), np.array(hdr["posR"], float)
             step = 2
             _, rng = self.session.terrain.render(pL, RL, Ks[0], w, h)
@@ -177,7 +215,8 @@ class MaskWorker:
         s = self.stats
         def agg(x):
             return {"median": round(float(np.median(x)), 4), "worst": round(float(np.max(x)), 4)} if x else None
-        out = {"frames": s["frames"], "ms": agg(s["ms"]), "checked": s["checked"]}
+        out = {"frames": s["frames"], "ms": agg(s["ms"]), "checked": s["checked"],
+               "rect_frames": s["rect_frames"], "rect_ok": s["rect_ok"]}
         for k in ("needed", "masked", "missed", "over", "missed_flat", "over_flat"):
             out[k] = agg(s[k])
         return out
@@ -216,7 +255,13 @@ class LiveSession:
             self.backend = SimBackend(self.cfg.sim)
         self.ctrl = FormationController(self.cfg.controller, *self.backend.launch_positions,
                                         heading_deg=self.heading, baseline_m=self.baseline)
-        self.rect_err = np.zeros(3)  # residual rectification error, deg (pitch, yaw, roll)
+        self.rect_err = np.zeros(3)  # residual rectification error, deg (pitch, yaw, roll), without browser frames
+        self.rect_S = np.eye(3)      # right-camera correction from the feature rectifier (R7)
+        self.rect_t = -1e9           # wall time of the latest rectifier estimate
+        self.lock_ok_t = -1e9        # ... and of the latest one with lock
+        self.lock_info = (False, 0, float("inf"))   # ok, inliers, vertical residual px
+        self.lock_alpha = 1.0        # stereo fades out while the rectifier has no lock
+        self.lock_lost = False
         self.next_cap = 0.0
         self.mask_cap = None         # (wall time, cap, near cap) from the latest browser stereo mask
         self.cap_src = None
@@ -226,6 +271,16 @@ class LiveSession:
         self.warp = False
         self.events.clear()
         self.events.append("Ready: press Start / Enter to launch")
+
+    def on_rectify(self, res: RectifyResult, S: np.ndarray):
+        """Latest feature-rectifier estimate on the browser's raw frames (call with self.lock)."""
+        now = time.monotonic()
+        self.rect_t = now
+        self.lock_info = (bool(res.ok), int(res.inliers), float(res.resid_vert_px))
+        if res.ok or self.lock_ok_t < 0:
+            self.rect_S = S              # without lock the rectifier holds its last estimate
+        if res.ok:
+            self.lock_ok_t = now
 
     # ------------------------------------------------------------------ input
     def handle(self, msg: dict):
@@ -244,6 +299,14 @@ class LiveSession:
                 v = self.backend.vehicles["LR".index(msg.get("vehicle", "R"))]
                 v.healthy = not v.healthy
                 self.events.append(f"fault injection: {msg.get('vehicle', 'R')} healthy={v.healthy}")
+            elif kind == "gimbal_kick" and not self.sitl:
+                # Test lock loss: knock the right camera 7 deg in roll, beyond what the feature
+                # rectifier accepts (5 deg); press again to restore.
+                g = self.backend.vehicles[1].gimbal
+                on = not getattr(g, "kicked", False)
+                g.kicked = on
+                g.bias[2] += GIMBAL_KICK_DEG if on else -GIMBAL_KICK_DEG
+                self.events.append(f"right gimbal {'knocked ' + str(GIMBAL_KICK_DEG) + ' deg in roll' if on else 'restored'}")
             elif kind == "reset":
                 self.reset_req = True
 
@@ -336,9 +399,31 @@ class LiveSession:
             Rs = list(self._view_R)
         else:
             self._view_R = Rs
-        # Residual rectification error: slow random walk of a few hundredths of a degree.
-        self.rect_err = 0.995 * self.rect_err + self.rng.normal(0, 0.003, 3)
-        R_right_rect = Rs[0] @ small_rotation(*np.radians(self.rect_err))
+        now = time.monotonic()
+        with self.lock:
+            rect_t, lock_ok_t, S, lock_info = self.rect_t, self.lock_ok_t, self.rect_S, self.lock_info
+        live_rect = now - rect_t < RECT_MAX_AGE_S
+        if live_rect:
+            # R7: the right eye is the raw camera corrected by the feature rectifier's estimate.
+            R_right_rect = Rs[1] @ S.T
+        else:
+            # No browser frames: ideal rectification with a slow random walk of a few
+            # hundredths of a degree.
+            self.rect_err = 0.995 * self.rect_err + self.rng.normal(0, 0.003, 3)
+            R_right_rect = Rs[0] @ small_rotation(*np.radians(self.rect_err))
+        # Lost lock: fade to 2D until it comes back (as the ground station would).
+        lost = live_rect and not lock_info[0] and now - lock_ok_t > LOCK_GRACE_S and out.stereo_alpha > 0
+        if lost != self.lock_lost:
+            self.lock_lost = lost
+            self.events.append(f"{self.t:.2f}s " + (f"rectifier lost lock ({lock_info[1]} matches): showing 2D"
+                                                     if lost else "rectifier lock regained"))
+        step = self.cfg.sim.dt
+        if lost:
+            self.lock_alpha = max(0.0, self.lock_alpha - step / LOCK_FADE_OUT_S)
+        elif out.stereo_alpha == 0:
+            self.lock_alpha = 1.0
+        else:
+            self.lock_alpha = min(1.0, self.lock_alpha + step / LOCK_FADE_IN_S)
         f = out.formation
         mid = (states[0].pos + states[1].pos) / 2
         agl = float(mid[2] - self.terrain.height(mid[0], mid[1]))
@@ -353,7 +438,11 @@ class LiveSession:
             self.mask_ctx = (agl, b_est)
         snap = {
             "t": round(self.t, 3),
-            "mode": out.mode.value, "alpha": out.stereo_alpha, "mono": out.mono_source,
+            "mode": out.mode.value, "alpha": out.stereo_alpha * self.lock_alpha, "mono": out.mono_source,
+            "frames": out.stereo_alpha > 0,   # browser: send frames for the rectifier and mask
+            "lock": {"live": live_rect, "ok": lock_info[0], "inliers": lock_info[1],
+                     "resid": round(lock_info[2], 2) if math.isfinite(lock_info[2]) else None,
+                     "lost": self.lock_lost},
             "heading": f.heading_deg, "baseline": f.baseline_m, "baseline_target": self.ctrl.baseline_target,
             "view_cap": out.view_cap_m if math.isfinite(out.view_cap_m) else None,
             "view_cap_src": self.cap_src,

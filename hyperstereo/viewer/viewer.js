@@ -269,7 +269,7 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { connected = true; status.style.display = 'none'; maskPending = null; };
   ws.onmessage = (ev) => {
-    if (typeof ev.data === 'string') { snap = JSON.parse(ev.data); window.__snapT = snap.t; onSnapshot(snap); } else onMask(ev.data);
+    if (typeof ev.data === 'string') { snap = JSON.parse(ev.data); window.__snapT = snap.t; window.__alpha = snap.alpha; onSnapshot(snap); } else onMask(ev.data);
   };
   ws.onclose = () => { connected = false; status.style.display = 'block';
     status.textContent = 'Disconnected from server, retrying…'; setTimeout(connect, 1000); };
@@ -293,13 +293,24 @@ let lastCapture = -1e9;
 const captures = new Map();  // id -> capture poses, for replies that arrive after a timeout
 const pix = [new Uint8Array(0), new Uint8Array(0)];
 
-function captureMask(now, hfov, baseline) {
-  const n = maskW * maskH, hdr = { id: ++maskSeq, w: maskW, h: maskH, hfov, shift_ndc: [], RL: null, RR: null };
+// Frames for the server: the left eye as displayed and the right camera's *raw* view (R7: the
+// server runs the feature rectifier on it, as on hardware). The stereo mask comes back in
+// the displayed (rectified) right eye's coordinates, so the capture records that pose.
+function captureMask(now, hfov, baseline, rawR, wantMask) {
+  const n = maskW * maskH, hdr = { id: ++maskSeq, w: maskW, h: maskH, hfov, shift_ndc: [], RL: null, RR: null,
+                                   raw: true, mask: wantMask };
   const msg = new Uint8Array(2 * n);
   const cap = { id: hdr.id, R: [], P: [], B: baseline };
   terrainMat.uniforms.maskOn.value = 0;
+  const shown = cams[1].matrix.clone();
   for (let i = 0; i < 2; i++) {
     const c = cams[i];
+    cap.R.push(new THREE.Matrix3().setFromMatrix4(_e.extractRotation(c.matrixWorld)));
+    cap.P.push(projP(c));
+    if (i === 1) {   // raw right camera: same position, unrectified orientation
+      c.matrix.compose(rawR.p, rawR.q, new THREE.Vector3(1, 1, 1));
+      c.updateMatrixWorld(true);
+    }
     sky.position.setFromMatrixPosition(c.matrixWorld); sky.updateMatrixWorld(true);
     terrainMat.uniforms.camPos.value.setFromMatrixPosition(c.matrixWorld);
     renderer.setRenderTarget(aRts[i]);
@@ -311,9 +322,8 @@ function captureMask(now, hfov, baseline) {
     const pose = neuPose(c);
     if (i === 0) { hdr.posL = pose.pos; hdr.RL = pose.R; } else { hdr.posR = pose.pos; hdr.RR = pose.R; }
     hdr.shift_ndc.push(-c.projectionMatrix.elements[8]);
-    cap.R.push(new THREE.Matrix3().setFromMatrix4(_e.extractRotation(c.matrixWorld)));
-    cap.P.push(projP(c));
   }
+  cams[1].matrix.copy(shown); cams[1].updateMatrixWorld(true);
   renderer.setRenderTarget(null);
   const h = new TextEncoder().encode(JSON.stringify(hdr));
   const out = new Uint8Array(4 + h.length + msg.length);
@@ -331,6 +341,7 @@ function onMask(buf) {
   const n0 = new DataView(buf).getUint32(0, true);
   const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n0)));
   if (maskPending && maskPending.id === hdr.id) maskPending = null;
+  if (hdr.nomask) return;   // frame was for the rectifier only
   const cap = captures.get(hdr.id);
   if (hdr.error || !cap || (maskCap && cap.id <= maskCap.id)) return;  // unknown or older than the one shown
   const n = hdr.w * hdr.h;
@@ -375,6 +386,7 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyT') send({ type: 'toggle', flag: 'rectify' });
   else if (e.code === 'KeyM') send({ type: 'toggle', flag: 'mask' });
   else if (e.code === 'KeyG') send({ type: 'fault', vehicle: 'R' });
+  else if (e.code === 'KeyJ') send({ type: 'gimbal_kick' });
   else if (e.code === 'KeyN') send({ type: 'reset' });
   else if (e.code === 'KeyV') setView(VIEWS[(VIEWS.indexOf(view) + 1) % VIEWS.length]);
   else if (e.code === 'KeyX') setView(view === 'cross' ? 'sbs' : 'cross'); else if (e.code === 'KeyU') { hudOn = !hudOn; if (!hudOn) { hudL.innerHTML = ''; hudR.innerHTML = ''; } }
@@ -429,6 +441,11 @@ function maskLabel(m) {
   if (maskLive) return `STEREO (${maskInfo.ms.toFixed(0)} ms, ${maskInfo.rtt.toFixed(0)} ms round trip)`;
   return maskCap ? 'STEREO (stale, using flat)' : 'STEREO (flat until ready)';
 }
+function lockLabel(l) {
+  if (!l || !l.live) return '';
+  if (l.lost) return ` <b>NO LOCK</b> (${l.inliers})`;
+  return l.ok ? ` lock ${l.inliers}` : ` lock? ${l.inliers}`;
+}
 const hudL = $('hudL'), hudR = $('hudR');
 let hudOn = true;
 function hud(s, padOn) {
@@ -438,7 +455,7 @@ function hud(s, padOn) {
 B ${s.baseline.toFixed(0)} m (→${s.baseline_target.toFixed(0)}${s.view_cap !== null && s.view_cap < s.baseline_target ? `, view cap ${s.view_cap.toFixed(0)}${s.view_cap_src === 'sensor' ? ' (sim)' : ''}` : ''})  sep ${s.sep.toFixed(1)} m
 hdg ${s.heading.toFixed(0)}°  AGL ${s.agl.toFixed(0)} m  pitch ${s.view_pitch.toFixed(1)}°${s.speed_frac < 0.99 ? `  <b>SPEED ${(s.speed_frac * 100).toFixed(0)}%</b> (lag ${s.lag.toFixed(0)} m)` : ''}
 scale ×${(s.baseline / 0.063).toFixed(0)}  ${health}
-rect ${flags.rectify ? 'ON' : 'OFF'}  mask ${maskLabel(flags.mask)}  ${view === 'cross' ? 'CROSS-EYED' : view}  ${padOn ? 'pad' : 'keys'}  ${s.sitl ? 'SITL' : 'sim'}
+rect ${flags.rectify ? 'ON' : 'OFF'}${lockLabel(s.lock)}  mask ${maskLabel(flags.mask)}  ${view === 'cross' ? 'CROSS-EYED' : view}  ${padOn ? 'pad' : 'keys'}  ${s.sitl ? 'SITL' : 'sim'}
 ${s.events.slice(-3).join('\n')}
 press ? for controls`;
   const off = 6;  // px of crossed disparity per eye so the HUD floats in front of the scene
@@ -471,9 +488,9 @@ function frame(now) {
   terrainMat.uniforms.eLim.value = s.e_lim_deg * Math.PI / 180;
   for (const c of cams) c.updateMatrixWorld(true);
   const wantStereoMask = s.flags.mask === 'stereo' && stereo;
-  if (wantStereoMask && connected) {
+  if (s.frames && connected) {   // stereo is up (or faded out only for lost lock)
     if (maskPending && now - maskPending.sent > MASK_TIMEOUT_MS) maskPending = null;  // lost reply
-    if (!maskPending && now - lastCapture >= MASK_PERIOD_MS) captureMask(now, s.hfov, s.baseline);
+    if (!maskPending && now - lastCapture >= MASK_PERIOD_MS) captureMask(now, s.hfov, s.baseline, smp.R, wantStereoMask);
   }
   maskLive = wantStereoMask && maskCap !== null && now - maskTime < MASK_MAX_AGE_MS
     && Math.abs(s.baseline - maskCap.B) < MASK_MAX_DB * maskCap.B;

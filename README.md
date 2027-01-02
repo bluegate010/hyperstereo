@@ -116,6 +116,7 @@ so Start reaches stereo in about a second instead of about 50 s.
 | | M / V / U | ground mask stereo · flat · off / cycle view (SBS · anaglyph · 2D · cross-eyed) / HUD |
 | | X | cross-eyed view on/off |
 | | G / N | inject right-drone fault / new flight |
+| | J | knock the right gimbal 7° in roll and back (sim): the rectifier loses lock and stereo fades to 2D |
 
 Ground mask: by default (`--mask stereo`) it's measured from the eye pair, as in the offline
 pipeline. About 10 times a second the browser renders a 480-pixel-wide copy of both eyes and
@@ -137,9 +138,15 @@ until the two images merge into a third in the middle. If they won't fuse, make 
 window narrower or sit further back. Append `?lod=2` to the URL
 to halve the terrain mesh resolution on weak GPUs.
 
-Limitations: the browser path doesn't run the real feature rectifier, which needs
-camera images the server never sees. Lock comes from the controller's settle
-criteria alone, and the offline runner remains the way to validate lock.
+Rectification and lock: while stereo is up, the frames the browser sends carry the right
+camera's *raw* view. The server runs the same feature rectifier as the offline pipeline on
+them (yaw held at 0 after calibration), and the right eye is drawn with its correction.
+The HUD shows `lock N` (inliers). If an estimate fails and none has had lock for 0.5 s, the
+rectifier holds its last correction, the HUD shows `NO LOCK` and stereo fades to 2D in
+0.5 s; it fades back in over 1 s once lock returns. Press J (sim) to knock the right gimbal
+beyond the rectifier's 5° limit and watch it happen. Without browser frames (no browser,
+or before the first one), the right eye falls back to ideal rectification with a
+simulated 0.03° error.
 
 ## Scenario format
 

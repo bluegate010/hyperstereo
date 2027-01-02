@@ -108,7 +108,6 @@ How to run everything is in `README.md`.
 | View cap in the batch runner comes from a sim depth sensor | The live viewer takes it from its own stereo masks (`baseline_cap_masked`); the runner still uses `ViewSensor`, which is faster for long flights | Companion computer |
 | No terrain following | Flying at a fixed height toward rising ground would hit it; the cap only narrows the stereo | Terrain-following altitude from a rangefinder |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
-| The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
 | SITL has no gimbal; `GimbalModel` stands in | Real gimbal behaviour unvalidated | Phase 2 |
 | Synthetic terrain, haze and textures | Feature matching on real imagery is untested | Phase 1 |
 | `phase0-sim` is the repo's only and default branch | There's no `main` for pull requests | Rename or create `main` |
@@ -184,8 +183,10 @@ How to run everything is in `README.md`.
   disparity doesn't fit their depth. Needed for 200 m.
 - **R6.** Frame-sync model: timestamp skew between the two video streams isn't
   simulated yet (it was assumed zero).
-- **R7.** Live viewer: run the real rectifier and lock check on rendered frames (GPU
-  readback), so live testing exercises lock loss.
+- **R7.** Done: the live viewer runs the feature rectifier on the raw rendered right view,
+  draws the right eye with its correction, and fades to 2D on lost lock (J knocks the
+  gimbal to test it). Its frame rate is the mask's (about 10 Hz on a GPU), so lock is
+  judged at that rate.
 - **R8.** Faster maneuvers: tune transit speed and settle tolerances against ArduCopter
   (WPNAV speeds, climb rate), and consider rotating while keeping one camera's 2D view
   steady (the "pivot" option).
