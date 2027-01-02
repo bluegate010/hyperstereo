@@ -175,12 +175,14 @@ class MaskWorker:
 
 class LiveSession:
     def __init__(self, cfg: Config, sitl: bool, heading: float, baseline: float, terrain: Terrain,
-                 mask_mode: str = "stereo"):
+                 mask_mode: str = "stereo", fast_start: bool = False):
         self.cfg, self.sitl, self.heading, self.baseline, self.terrain = cfg, sitl, heading, baseline, terrain
         self.lock = threading.Lock()
         self.axes = {"fwd": 0.0, "right": 0.0, "up": 0.0, "pitch": 0.0}
         self.pending: list[dict] = []
         self.default_mask = mask_mode
+        self.fast_start = fast_start and not sitl
+        self.warp = False   # running faster than real time (fast start, until first stereo)
         self.flags = {"rectify": True, "mask": mask_mode}
         self.mask_ctx = (100.0, 50.0)   # (height above ground, baseline) for the flat-ground fallback
         self.events: deque[str] = deque(maxlen=8)
@@ -209,6 +211,7 @@ class LiveSession:
         self._view_R = None          # last forward-looking camera rotations (held during calibration)
         self.flags.update(rectify=True, mask=self.default_mask)  # don't let a comparison toggle leak into a new flight
         self.t = 0.0
+        self.warp = False
         self.events.clear()
         self.events.append("Ready: press Start / Enter to launch")
 
@@ -261,8 +264,9 @@ class LiveSession:
                 wall0 = time.monotonic()
             pilot = self._pilot()
             if pilot.start and self.ctrl.mode == Mode.IDLE:
-                self.events.append("launching...")
+                self.events.append("launching..." + (" (fast start)" if self.fast_start else ""))
                 self.backend.launch()
+                self.warp = self.fast_start
             states = self.backend.states()
             self._measure_view(states)
             out = self.ctrl.update(self.t, dt, pilot, states)
@@ -273,6 +277,11 @@ class LiveSession:
                 self.backend.land()
             self._publish(out, states)
             self.t += dt
+            if self.warp and (out.mode == Mode.STEREO or out.mode == Mode.HOLD or self.t > 600.0):
+                self.warp = False   # first stereo (or trouble): back to real time
+                wall0 = time.monotonic() - self.t
+            if self.warp:
+                continue
             if not self.sitl:  # SITL paces itself to its own clock
                 lag = wall0 + self.t - time.monotonic()
                 if lag > 0:
@@ -429,6 +438,10 @@ def make_app(session: LiveSession, assets: dict[str, bytes], masker: MaskWorker)
     app.router.add_get("/terrain/{name}", terrain)
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/maskstats", maskstats)
+
+    async def state(_):   # server clock, e.g. to measure how far a browser's view trails it
+        return web.json_response({"t": session.t, "mode": session.ctrl.mode.value})
+    app.router.add_get("/state", state)
     app.router.add_static("/static/", VIEWER_DIR)
     return app
 
@@ -453,6 +466,9 @@ def main(argv=None):
                     help="don't slow the formation when the drones fall behind their slots")
     ap.add_argument("--max-airspeed", type=float, default=None,
                     help="built-in sim: drones' top airspeed, m/s (default 15; SITL's quad ~10.5)")
+    ap.add_argument("--fast-start", action="store_true",
+                    help="built-in sim: fly launch, assembly and calibration faster than real time, "
+                         "so Start reaches stereo in a second or two")
     ap.add_argument("--mask-check", action="store_true",
                     help="score every live stereo mask against ground truth (GET /maskstats)")
     a = ap.parse_args(argv)
@@ -481,7 +497,9 @@ def main(argv=None):
         cfg.sim.max_airspeed_mps = a.max_airspeed
     print("generating terrain...")
     T = Terrain.generate()
-    session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T, a.mask)
+    if a.fast_start and a.sitl:
+        print("note: --fast-start only applies to the built-in sim (use start_sitl.sh's speed-up)")
+    session = LiveSession(cfg, a.sitl, a.heading, a.baseline, T, a.mask, a.fast_start)
     masker = MaskWorker(session, a.mask_check)
     th = threading.Thread(target=session.run, daemon=True)
     th.start()

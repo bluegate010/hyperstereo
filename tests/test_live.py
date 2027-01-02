@@ -90,3 +90,33 @@ def test_mask_worker_round_trip(terrain):
     for want in ("flat", "off", "stereo"):
         s.handle({"type": "toggle", "flag": "mask"})
         assert s.flags["mask"] == want
+
+
+def test_fast_start_reaches_stereo_quickly_then_runs_in_real_time(terrain):
+    cfg = Config()
+    cfg.sim.gps_sigma_m = 0.02
+    s = LiveSession(cfg, sitl=False, heading=0.0, baseline=50.0, terrain=terrain, fast_start=True)
+    th = threading.Thread(target=s.run, daemon=True)
+    th.start()
+    try:
+        time.sleep(0.2)
+        s.handle({"type": "cmd", "cmd": {"start": True}})
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 20.0:
+            with s.lock:
+                snap = s.snapshot
+            if snap and snap["mode"] == "STEREO":
+                break
+            time.sleep(0.05)
+        wall = time.monotonic() - t0
+        assert snap["mode"] == "STEREO" and snap["t"] > 40.0 and wall < 15.0
+        # Back to real time: sim time now advances at about wall-clock rate.
+        t_sim, t_wall = snap["t"], time.monotonic()
+        time.sleep(1.0)
+        with s.lock:
+            snap = s.snapshot
+        rate = (snap["t"] - t_sim) / (time.monotonic() - t_wall)
+        assert 0.7 < rate < 1.2 and not s.warp
+    finally:
+        s.stop.set()
+        th.join(timeout=2)

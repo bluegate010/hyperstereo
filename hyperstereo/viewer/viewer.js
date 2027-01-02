@@ -269,7 +269,7 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { connected = true; status.style.display = 'none'; maskPending = null; };
   ws.onmessage = (ev) => {
-    if (typeof ev.data === 'string') { snap = JSON.parse(ev.data); onSnapshot(snap); } else onMask(ev.data);
+    if (typeof ev.data === 'string') { snap = JSON.parse(ev.data); window.__snapT = snap.t; onSnapshot(snap); } else onMask(ev.data);
   };
   ws.onclose = () => { connected = false; status.style.display = 'block';
     status.textContent = 'Disconnected from server, retrying…'; setTimeout(connect, 1000); };

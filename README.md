@@ -98,6 +98,8 @@ headset display (for SBS glasses, switch them to their 3D/SBS mode), click
 **Full screen**, and press a gamepad button so the browser picks up the controller.
 Press `?` for the control map. Add `--sitl` to fly two ArduPilot SITL instances
 (start them with `scripts/start_sitl.sh 1`); `--host 0.0.0.0` serves other devices.
+`--fast-start` (built-in sim) flies launch, assembly and calibration faster than real time,
+so Start reaches stereo in about a second instead of about 50 s.
 
 | Gamepad (standard layout) | Keyboard | Action |
 |---|---|---|

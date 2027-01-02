@@ -104,7 +104,6 @@ How to run everything is in `README.md`.
 | Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
 | Stereo mask validated only on rendered terrain | Real video (noise, blur, exposure mismatch, water, moving trees) may match worse; the "textured but unmatched = near" rule needs checking on footage | Phase 2 |
 | Live viewer needs a fast browser for the stereo mask | Masks arrive after one round trip (readback + 37 ms matching). In headless software GL (~6 fps) the round trip was ~1 s and the flat-ground fallback showed 44% of the time | Test on a real GPU; a GPU-side matcher if needed |
-| Viewer falls behind when the browser renders slower than the snapshot rate | Snapshots (50 Hz) queue up and the HUD and controls lag; seen at 3 fps with full-resolution terrain in software GL | Drop stale snapshots; use `?lod=` |
 | Baseline cap fraction (60% of the frame) is a guess | Sets how far the formation narrows near terrain | Headset trials; maybe a pilot setting |
 | View cap measured by a sim depth sensor | On hardware it should come from the stereo mask's disparities; the live viewer doesn't use its masks for the cap yet | Companion computer |
 | No terrain following | Flying at a fixed height toward rising ground would hit it; the cap only narrows the stereo | Terrain-following altitude from a rangefinder |
@@ -112,7 +111,6 @@ How to run everything is in `README.md`.
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |
 | SITL has no gimbal; `GimbalModel` stands in | Real gimbal behaviour unvalidated | Phase 2 |
 | Synthetic terrain, haze and textures | Feature matching on real imagery is untested | Phase 1 |
-| Takes about 50 s of real time to reach stereo in the live viewer | Slow iteration when testing in a headset | Optional fast-start mode |
 | `phase0-sim` is the repo's only and default branch | There's no `main` for pull requests | Rename or create `main` |
 
 ## 5. Roadmap
