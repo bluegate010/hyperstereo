@@ -473,3 +473,52 @@ def test_gimbals_pan_to_sighting_angles_before_transit_ends():
     assert before and before[-1].sighting
     yl = before[-1].left.gimbal_yaw_deg
     assert abs(((yl - (90.0 + 90.0 - ctrl.yaw_corr[0])) + 180) % 360 - 180) < 1e-6   # final heading 90, pan +90
+
+
+def test_about_face_turns_in_place_and_swaps_the_eyes():
+    from hyperstereo.geometry import right_vec
+    ctrl = make_ctrl()
+    log = run_ideal(ctrl, lambda t: PilotInput(start=t < 0.05, about_face=9.995 <= t < 10.015), 25.0)
+    o0 = next(o for t, o in log if t >= 9.9)
+    assert o0.mode == Mode.STEREO and o0.eyes == (0, 1)
+    corr0 = o0.yaw_corr_deg
+    turn = [o for _, o in log if o.mode == Mode.ABOUT_FACE]
+    assert turn and all(o.stereo_alpha == 0.0 for o in turn)
+    # the drones stay where they are (setpoints in drone order) while both yaw the same way
+    for o in turn:
+        assert np.allclose(o.left.pos, o0.left.pos) and np.allclose(o.right.pos, o0.right.pos)
+        assert o.left.yaw_deg == pytest.approx(o.right.yaw_deg)
+    turned = [wrap_deg(o.left.yaw_deg - o0.left.yaw_deg) % 360.0 for o in turn]
+    assert turned == sorted(turned) and turned[-1] > 170.0
+    assert len(turn) * 0.02 < 5.0                      # 180 deg at up to 60 deg/s
+    end = next((t, o) for t, o in log if t > 10.0 and o.mode == Mode.STEREO)
+    t_back, o1 = end
+    assert t_back - 10.0 < 10.0                        # fade, turn, calibrate, settle, fade in
+    assert o1.eyes == (1, 0) and o1.face_count == 1
+    assert ctrl.formation.heading_deg == pytest.approx(180.0)
+    # not pseudoscopic: drone 1 (launched on the right) now feeds the left eye, and it is on the
+    # left of the new view; drone 0 is a full baseline to its right
+    B = ctrl.formation.baseline_m
+    assert np.dot(right_vec(180.0), o1.left.pos - o1.right.pos) == pytest.approx(B)
+    assert np.allclose(o1.left.pos, o0.left.pos) and np.allclose(o1.right.pos, o0.right.pos)
+    # each camera points at the new heading, with its own yaw correction
+    assert o1.yaw_corr_deg == pytest.approx(corr0, abs=0.05)
+
+
+def test_about_face_keeps_the_yaw_corrections_with_their_cameras_without_recalibrating():
+    ctrl = make_ctrl(about_face_recalibrate=False)
+    ctrl.yaw_corr = np.array([1.0, -2.0])     # pretend the calibration found these
+    ctrl.yaw_calibrated = True
+    log = run_ideal(ctrl, lambda t: PilotInput(start=t < 0.05, about_face=9.995 <= t < 10.015), 20.0)
+    modes = [o.mode for t, o in log if t > 10.0]
+    assert Mode.CALIBRATING not in modes and modes[-1] == Mode.STEREO
+    o = log[-1][1]
+    assert o.eyes == (1, 0) and o.yaw_corr_deg == pytest.approx(tuple(ctrl.yaw_corr[::-1]))
+    assert o.left.gimbal_yaw_deg == pytest.approx((180.0 - o.yaw_corr_deg[0]) % 360.0)
+
+
+def test_rotation_requests_are_ignored_during_an_about_face():
+    ctrl = make_ctrl()
+    log = run_ideal(ctrl, lambda t: PilotInput(start=t < 0.05, about_face=9.995 <= t < 10.015,
+                                               rotate_deg=45.0 if 11.995 <= t < 12.015 else None), 25.0)
+    assert ctrl.formation.heading_deg == pytest.approx(180.0) and log[-1][1].mode == Mode.STEREO

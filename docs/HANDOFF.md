@@ -60,6 +60,7 @@ The project plan has six phases:
 | `docs/yaw-calibration.md` | Yaw calibration without terrain data: design and results |
 | `docs/frame-sync.md` | Timing skew between the two video streams (R6) |
 | `docs/maneuvers.md` | Faster maneuvers (R8) and calibrating on the move |
+| `docs/about-face.md` | 180° turns in place with the eyes swapped between drones |
 
 How to run everything is in `README.md`.
 
@@ -104,7 +105,7 @@ How to run everything is in `README.md`.
 | Drift tracker runs only in the offline pipeline | Not in the live viewer or a real-time path yet; untested on views with few distant features | Port to companion computer |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
 | Calibration in motion assumes a known position lag and ~10 ms timing | 30 ms measured on SITL; real hardware needs its own figure, and strobe detections need timestamps | Measure in Phase 2 |
-| Rotations in wind are limited by the upwind drone's airspeed | A 180° turn at 100 m still takes 35 s on SITL in 6 m/s wind | Choose the rotation direction, or slower arcs only upwind |
+| Rotations in wind are limited by the upwind drone's airspeed | A flown 180° turn at 100 m still takes 35 s on SITL in 6 m/s wind (an about-face takes 8.4 s) | Choose the rotation direction, or slower arcs only upwind |
 | Stereo mask validated only on rendered terrain | Real video (noise, blur, exposure mismatch, water, moving trees) may match worse; the "textured but unmatched = near" rule needs checking on footage | Phase 2 |
 | Live viewer needs a fast browser for the stereo mask | Masks arrive after one round trip (readback + 37 ms matching). In headless software GL (~6 fps) the round trip was ~1 s and the flat-ground fallback showed 44% of the time | Test on a real GPU; a GPU-side matcher if needed |
 | Baseline cap fraction (60% of the frame) is a guess | Sets how far the formation narrows near terrain | Headset trials; maybe a pilot setting |
@@ -197,6 +198,9 @@ How to run everything is in `README.md`.
   velocity feed-forward were tried and left as options: on SITL they didn't help (wind
   limits the upwind drone; guided mode overshot). Pivot rotation was considered and not
   built: twice the distance per degree for a cosmetic 2D benefit.
+- **About-face.** Done (docs/about-face.md): both drones yaw 180° in place and the eyes swap
+  drones. 8.4 s per 180° in the sim and on SITL, against 25–35 s flown. Pilot-triggered only
+  (B / left stick click); large rotations still fly the arc.
 
 ### Toward hardware (Phases 1–3)
 

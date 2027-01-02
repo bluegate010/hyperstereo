@@ -178,3 +178,38 @@ def test_rectifier_on_raw_frames_corrects_the_right_eye_and_reports_lock(terrain
     mw.compute(pack({**hdr, "id": 9}, flat, flat))
     assert not s.lock_info[0]
     assert np.allclose(s.rect_S, good)   # holds the last good estimate
+
+
+def test_about_face_swaps_which_drone_feeds_each_eye(terrain):
+    cfg = Config()
+    cfg.sim.gps_sigma_m = 0.02
+    s = LiveSession(cfg, sitl=False, heading=0.0, baseline=50.0, terrain=terrain, fast_start=True)
+    th = threading.Thread(target=s.run, daemon=True)
+    th.start()
+
+    def wait(pred, timeout):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            with s.lock:
+                snap = s.snapshot
+            if snap and pred(snap):
+                return snap
+            time.sleep(0.02)
+        raise AssertionError(f"timed out; last mode {snap and snap['mode']}")
+
+    try:
+        time.sleep(0.2)
+        s.handle({"type": "cmd", "cmd": {"start": True}})
+        before = wait(lambda sn: sn["mode"] == "STEREO", 20.0)
+        s.handle({"type": "cmd", "cmd": {"about_face": True}})
+        mid = wait(lambda sn: sn["mode"] == "ABOUT_FACE" and sn["t"] > before["t"] + 2.0, 10.0)
+        # the 2D feed shows the turn: the camera heading is partway round
+        fwd = lambda sn, i: np.array(sn["cams"][i]["R"]).reshape(3, 3)
+        assert mid["alpha"] == 0.0 and not np.allclose(fwd(mid, 0), fwd(before, 0), atol=0.1)
+        after = wait(lambda sn: sn["mode"] == "STEREO" and sn["face"] == 1, 20.0)
+        # same two cameras, swapped between the eyes: positions barely moved
+        for i in (0, 1):
+            assert np.linalg.norm(np.subtract(after["cams"][i]["pos"], before["cams"][1 - i]["pos"])) < 2.0
+    finally:
+        s.stop.set()
+        th.join(timeout=2)

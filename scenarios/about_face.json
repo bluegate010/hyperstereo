@@ -1,0 +1,14 @@
+{
+  "name": "about_face",
+  "heading_deg": 0,
+  "baseline_m": 100,
+  "duration_s": 260,
+  "events": [
+    {"t": 1,   "cmd": {"start": true}},
+    {"t": 80,  "cmd": {"about_face": true}},
+    {"t": 120, "cmd": {"v_forward": 4.0}},
+    {"t": 135, "cmd": {"v_forward": 0.0}},
+    {"t": 150, "cmd": {"about_face": true}},
+    {"t": 190, "cmd": {"recover": true}}
+  ]
+}

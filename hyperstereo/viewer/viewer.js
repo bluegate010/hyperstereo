@@ -258,7 +258,8 @@ function sampleAt(now) {
   while (i > 0 && buf[i - 1].s.t > t) i--;
   const b = buf[i], a = i > 0 ? buf[i - 1] : b;
   const span = b.s.t - a.s.t;
-  const f = span > 0 ? Math.min(1, Math.max(0, (t - a.s.t) / span)) : 1;
+  // Across an about-face the eyes swap drones: jump, don't slide a camera across the baseline.
+  const f = a.s.face !== b.s.face ? 1 : span > 0 ? Math.min(1, Math.max(0, (t - a.s.t) / span)) : 1;
   return { s: f < 0.5 ? a.s : b.s, L: lerpPose(a.L, b.L, f), R: lerpPose(a.R, b.R, f), Rrect: lerpPose(a.Rrect, b.Rrect, f) };
 }
 
@@ -377,7 +378,7 @@ const KEY_CMDS = {
   KeyQ: { rotate_deg: -45 }, KeyE: { rotate_deg: 45 }, KeyZ: { rotate_deg: -90 }, KeyC: { rotate_deg: 90 },
   ArrowUp: { baseline_delta: 5 }, ArrowDown: { baseline_delta: -5 },
   PageUp: { baseline_delta: 25 }, PageDown: { baseline_delta: -25 },
-  Enter: { start: true }, Backspace: { recover: true }, KeyH: { resume: true },
+  Enter: { start: true }, Backspace: { recover: true }, KeyH: { resume: true }, KeyB: { about_face: true },
 };
 window.addEventListener('keydown', (e) => {
   if (e.repeat) return;
@@ -404,7 +405,7 @@ $('fs').addEventListener('click', () => document.documentElement.requestFullscre
 
 const PAD_CMDS = { 4: { rotate_deg: -45 }, 5: { rotate_deg: 45 }, 14: { rotate_deg: -90 }, 15: { rotate_deg: 90 },
   12: { baseline_delta: 5 }, 13: { baseline_delta: -5 }, 3: { baseline_delta: 25 }, 0: { baseline_delta: -25 },
-  9: { start: true }, 8: { recover: true }, 2: { resume: true } };
+  9: { start: true }, 8: { recover: true }, 2: { resume: true }, 10: { about_face: true } };
 let prevButtons = [];
 const dz = (v) => (Math.abs(v) < 0.12 ? 0 : (v - Math.sign(v) * 0.12) / 0.88);
 const k = (pos, neg) => (keys.has(pos) ? 1 : 0) - (keys.has(neg) ? 1 : 0);

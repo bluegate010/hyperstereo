@@ -55,10 +55,11 @@ class Mode(str, Enum):
     HOLD = "HOLD"
     CALIBRATING = "CALIBRATING"
     NEAR_2D = "NEAR_2D"             # 2D because the view is too near for stereo at any baseline
+    ABOUT_FACE = "ABOUT_FACE"       # both drones yawing 180 deg in place; the eyes then swap drones
 
 
 FORMATION_MODES = {Mode.CALIBRATING, Mode.SETTLING, Mode.FADING_IN, Mode.STEREO, Mode.FADING_OUT, Mode.TRANSIT,
-                   Mode.NEAR_2D}
+                   Mode.NEAR_2D, Mode.ABOUT_FACE}
 AIRBORNE_MODES = FORMATION_MODES | {Mode.ASSEMBLING, Mode.RECOVERING, Mode.HOLD}
 
 
@@ -85,6 +86,7 @@ class PilotInput:
     start: bool = False
     recover: bool = False
     resume: bool = False
+    about_face: bool = False            # one-shot: turn 180 deg in place and swap the eyes
 
 
 @dataclass
@@ -115,6 +117,8 @@ class Output:
     speed_frac: float = 1.0         # pilot speed actually flown (1 = unlimited; < 1 = leash)
     lag_m: float = 0.0              # worst drone lag behind its slot along the direction of travel
     sighting: bool = False          # gimbals panned to sight each other (2D feed not forward)
+    eyes: tuple[int, int] = (0, 1)  # which drone (0 = launched left) feeds the left, right eye
+    face_count: int = 0             # increments on each completed about-face (the view changed)
 
 
 def _bearing(frm: np.ndarray, to: np.ndarray) -> float:
@@ -152,6 +156,12 @@ class FormationController:
         self.b_rate = 0.0         # current baseline rate in transit, m/s (signed)
         self._prev_slots = None   # last tick's formation slots, for velocity feed-forward
         self._sighting = False
+        # About-face. The controller works in eye order: eye 0 is the left eye. `eyes` maps
+        # eyes to drones, and update() reorders states in and setpoints out.
+        self.eyes = (0, 1)
+        self.face_count = 0
+        self.face_done = 0.0      # degrees turned so far in ABOUT_FACE
+        self.face_rate = 0.0
         self._slot_vel = None
         self.baseline_target = self.formation.baseline_m
         self.after_fade_out: Mode = Mode.TRANSIT
@@ -408,6 +418,51 @@ class FormationController:
     # ------------------------------------------------------------------ main step
     def update(self, t: float, dt: float, pilot: PilotInput,
                states: tuple[VehicleState, VehicleState], stereo_ok: bool = True) -> Output:
+        """states in drone order (0 = the drone launched on the left). Output.left / .right are
+        setpoints in drone order too, and Output.eyes says which drone feeds which eye."""
+        e = self.eyes
+        out = self._update(t, dt, pilot, (states[e[0]], states[e[1]]), stereo_ok)
+        e = self.eyes           # an about-face may have just swapped them
+        sp, yc = [None, None], [0.0, 0.0]
+        sp[e[0]], sp[e[1]] = out.left, out.right
+        yc[e[0]], yc[e[1]] = out.yaw_corr_deg
+        out.left, out.right = sp
+        out.yaw_corr_deg = tuple(yc)
+        out.eyes, out.face_count = e, self.face_count
+        return out
+
+    def _start_about_face(self) -> bool:
+        """Pilot asked for an about-face. Returns True if it needs a fade-out first."""
+        if self.rotate_remaining or self.mode in (Mode.TRANSIT, Mode.FADING_OUT, Mode.ABOUT_FACE):
+            return False
+        self.face_done, self.face_rate = 0.0, 0.0
+        if self.mode in (Mode.STEREO, Mode.FADING_IN):
+            self.after_fade_out = Mode.ABOUT_FACE
+            self._set_mode(Mode.FADING_OUT, "about-face requested")
+        else:
+            self._set_mode(Mode.ABOUT_FACE, "about-face requested")
+        return True
+
+    def _finish_about_face(self) -> None:
+        """Both drones now face the other way, so the one on the left of the new view is the
+        former right drone: swap the eyes (with everything kept per drone), and keep the 2D
+        feed on the same drone."""
+        f = self.formation
+        self.formation = f.moved(heading_deg=(f.heading_deg + 180.0) % 360.0)
+        self.eyes = (self.eyes[1], self.eyes[0])
+        self.yaw_corr = self.yaw_corr[::-1].copy()
+        self.launch = (self.launch[1], self.launch[0])
+        self.mono_source = "R" if self.mono_source == "L" else "L"
+        self.face_count += 1
+        self.face_done, self.face_rate = 0.0, 0.0
+        self._prev_slots = None
+        if self.cfg.calibrate and self.cfg.about_face_recalibrate:
+            self._arrived("about-face complete")
+        else:
+            self._set_mode(Mode.SETTLING, "about-face complete")
+
+    def _update(self, t: float, dt: float, pilot: PilotInput,
+                states: tuple[VehicleState, VehicleState], stereo_ok: bool = True) -> Output:
         self.t = t
         cfg = self.cfg
         f = self.formation
@@ -450,11 +505,14 @@ class FormationController:
             self._plan_spread(states[0].pos, states[1].pos)
             self.mono_source = "L"
             self._set_mode(Mode.ASSEMBLING, "resume")
+        elif self.mode in FORMATION_MODES and pilot.about_face:
+            self._start_about_face()
         elif self.mode in FORMATION_MODES and pilot.recover:
             self.rotate_remaining = 0.0
             self.after_fade_out = Mode.RECOVERING
             self._set_mode(Mode.FADING_OUT, "recover")
-        elif self.mode in FORMATION_MODES and (pilot.rotate_deg or pilot.baseline_m is not None):
+        elif (self.mode in FORMATION_MODES and self.mode != Mode.ABOUT_FACE
+              and (pilot.rotate_deg or pilot.baseline_m is not None)):
             if self._request_maneuver(pilot.rotate_deg, pilot.baseline_m):
                 if self.mode in (Mode.STEREO, Mode.FADING_IN):
                     self.after_fade_out = Mode.TRANSIT
@@ -462,8 +520,8 @@ class FormationController:
                 elif self.mode in (Mode.SETTLING, Mode.CALIBRATING, Mode.NEAR_2D):
                     self._set_mode(Mode.TRANSIT, "maneuver requested")
 
-        # ---- virtual-vehicle translation
-        if self.mode in FORMATION_MODES:
+        # ---- virtual-vehicle translation (none during an about-face: the drones turn in place)
+        if self.mode in FORMATION_MODES and self.mode != Mode.ABOUT_FACE:
             v = (forward_vec(f.heading_deg) * pilot.v_forward + right_vec(f.heading_deg) * pilot.v_right)
             hs = np.linalg.norm(v[:2])
             if hs > self.MAX_CENTER_SPEED:
@@ -502,6 +560,14 @@ class FormationController:
                     self._arrived("periodic yaw recalibration")
                 else:
                     self._set_mode(self.after_fade_out)
+        elif self.mode == Mode.ABOUT_FACE:
+            # Drones hold position and yaw in place; the 2D feed shows the turn.
+            left = 180.0 - self.face_done
+            self.face_rate = _profile(self.face_rate, left, cfg.about_face_rate_dps, cfg.about_face_accel_dps2, dt)
+            self.face_done = min(180.0, self.face_done + max(self.face_rate, 0.0) * dt)
+            if self.face_done >= 180.0:
+                self._finish_about_face()
+                f = self.formation
         elif self.mode == Mode.TRANSIT:
             half = max(f.baseline_m / 2.0, 1.0)
             omega = min(np.degrees(cfg.transit_speed_mps / half), cfg.max_yaw_rate_dps)
@@ -613,13 +679,16 @@ class FormationController:
         # Vehicles yaw with the formation; gimbals lead to the final heading during transit.
         # Gimbal yaw commands subtract each camera's calibrated yaw error, so the cameras
         # physically point where intended.
+        face = self.face_done if self.mode == Mode.ABOUT_FACE else 0.0   # about-face: turn in place
+        final_heading = (final_heading + face) % 360.0
         gy = [(final_heading - c) % 360.0 for c in self.yaw_corr]
         self._sighting = (self.mode == Mode.CALIBRATING and self.cal_phase in ("point", "measure")) \
             or self._prepanning()
         if self._sighting:
             gy, pitch = list(self._sighting_yaws()), 0.0
-        return (Setpoint(np.asarray(pl, float), f.heading_deg, gy[0], pitch),
-                Setpoint(np.asarray(pr, float), f.heading_deg, gy[1], pitch))
+        yaw = (f.heading_deg + face) % 360.0
+        return (Setpoint(np.asarray(pl, float), yaw, gy[0], pitch),
+                Setpoint(np.asarray(pr, float), yaw, gy[1], pitch))
 
     def _feed_forward(self, sps, dt) -> None:
         """Slot velocity (finite difference) as feed-forward, so the autopilot flies the moving

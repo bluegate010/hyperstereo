@@ -53,7 +53,7 @@ VIEWER_DIR = Path(__file__).parent / "viewer"
 MAX_SPEED = 6.0      # m/s, full stick
 MAX_CLIMB = 2.0      # m/s
 PITCH_RATE = 10.0    # deg/s, full trigger
-ONE_SHOT = {"rotate_deg", "baseline_delta", "start", "recover", "resume"}
+ONE_SHOT = {"rotate_deg", "baseline_delta", "start", "recover", "resume", "about_face"}
 MASK_MODES = ("stereo", "flat", "off")
 MASK_CAP_MAX_AGE_S = 2.0   # use the browser masks' baseline cap while this fresh
 RECT_MAX_AGE_S = 3.0       # rectify the right eye from the browser frames while this fresh
@@ -93,6 +93,7 @@ class MaskWorker:
         self.rect: FeatureRectifier | None = None
         self.rect_key = None
         self.rect_last = -1e9
+        self.rect_epoch_seen = -1
 
     def compute(self, data: bytes) -> tuple[bytes, dict | None]:
         hdr, body = unpack(data)
@@ -150,9 +151,10 @@ class MaskWorker:
         now = time.monotonic()
         if self.rect is None or key != self.rect_key:
             self.rect, self.rect_key = FeatureRectifier(K, nfeatures=800), key
-        elif now - self.rect_last > RECT_MAX_AGE_S:
-            self.rect.reset()           # frames stopped (2D, new flight): don't smooth across the gap
+        elif now - self.rect_last > RECT_MAX_AGE_S or self.session.rect_epoch != self.rect_epoch_seen:
+            self.rect.reset()           # frames stopped (2D, new flight) or eyes swapped: start afresh
         self.rect_last = now
+        self.rect_epoch_seen = self.session.rect_epoch
         res = self.rect.estimate(gl, gr, yaw_deg=0.0)
         self.stats["rect_frames"] += 1
         self.stats["rect_ok"] += int(res.ok)
@@ -262,6 +264,8 @@ class LiveSession:
         self.lock_info = (False, 0, float("inf"))   # ok, inliers, vertical residual px
         self.lock_alpha = 1.0        # stereo fades out while the rectifier has no lock
         self.lock_lost = False
+        self.face_seen = 0           # about-faces seen (each swaps the eyes)
+        self.rect_epoch = getattr(self, "rect_epoch", 0) + 1   # tells MaskWorker to reset its rectifier
         self.next_cap = 0.0
         self.mask_cap = None         # (wall time, cap, near cap) from the latest browser stereo mask
         self.cap_src = None
@@ -296,13 +300,13 @@ class LiveSession:
             elif kind == "toggle" and msg.get("flag") in self.flags:
                 self.flags[msg["flag"]] = not self.flags[msg["flag"]]
             elif kind == "fault":
-                v = self.backend.vehicles["LR".index(msg.get("vehicle", "R"))]
+                v = self.backend.vehicles[self.ctrl.eyes["LR".index(msg.get("vehicle", "R"))]]   # by eye
                 v.healthy = not v.healthy
                 self.events.append(f"fault injection: {msg.get('vehicle', 'R')} healthy={v.healthy}")
             elif kind == "gimbal_kick" and not self.sitl:
                 # Test lock loss: knock the right camera 7 deg in roll, beyond what the feature
                 # rectifier accepts (5 deg); press again to restore.
-                g = self.backend.vehicles[1].gimbal
+                g = self.backend.vehicles[self.ctrl.eyes[1]].gimbal   # the right eye's drone
                 on = not getattr(g, "kicked", False)
                 g.kicked = on
                 g.bias[2] += GIMBAL_KICK_DEG if on else -GIMBAL_KICK_DEG
@@ -323,7 +327,7 @@ class LiveSession:
             if "baseline_delta" in c:
                 base = p.baseline_m if p.baseline_m is not None else self.ctrl.baseline_target
                 p.baseline_m = base + float(c["baseline_delta"])
-            for k in ("start", "recover", "resume"):
+            for k in ("start", "recover", "resume", "about_face"):
                 if c.get(k):
                     setattr(p, k, True)
         return p
@@ -382,7 +386,8 @@ class LiveSession:
             self.ctrl.set_view_cap(mc[1], mc[2])
             return
         self.cap_src = "sensor"
-        c0, c1 = self.backend.camera_poses()
+        cp = self.backend.camera_poses()
+        c0, c1 = cp[self.ctrl.eyes[0]], cp[self.ctrl.eyes[1]]    # left eye, right eye
         b_est = float(np.linalg.norm(states[0].pos - states[1].pos))
         disp = self.sensor.disparities(c0.pos, cam_rotation(c0.yaw_deg, c0.pitch_deg, c0.roll_deg), c1.pos)
         cc, w = self.cfg.controller, self.cfg.camera.width
@@ -391,7 +396,18 @@ class LiveSession:
 
     def _publish(self, out, states):
         cfg = self.cfg
-        cams = self.backend.camera_poses()
+        cp = self.backend.camera_poses()
+        cams = [cp[out.eyes[0]], cp[out.eyes[1]]]      # left eye, right eye (an about-face swaps them)
+        if out.face_count != self.face_seen:
+            # The eyes just swapped drones: nothing measured on the old pair carries over.
+            self.face_seen = out.face_count
+            if self._view_R is not None:
+                self._view_R = self._view_R[::-1]
+            with self.lock:
+                self.rect_S, self.rect_t, self.lock_ok_t = np.eye(3), -1e9, -1e9
+                self.lock_info = (False, 0, float("inf"))
+                self.mask_cap = None
+                self.rect_epoch += 1
         Rs = [cam_rotation(c.yaw_deg, c.pitch_deg, c.roll_deg) for c in cams]
         # During yaw calibration the gimbals pan 90 deg to sight each other's strobe. Like a
         # real ground station, hold the last forward view instead of swinging the 2D feed.
@@ -440,6 +456,7 @@ class LiveSession:
             "t": round(self.t, 3),
             "mode": out.mode.value, "alpha": out.stereo_alpha * self.lock_alpha, "mono": out.mono_source,
             "frames": out.stereo_alpha > 0,   # browser: send frames for the rectifier and mask
+            "face": out.face_count,           # browser: don't interpolate poses across an eye swap
             "lock": {"live": live_rect, "ok": lock_info[0], "inliers": lock_info[1],
                      "resid": round(lock_info[2], 2) if math.isfinite(lock_info[2]) else None,
                      "lost": self.lock_lost},

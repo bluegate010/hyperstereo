@@ -15,6 +15,11 @@ class ControllerConfig:
 
     # Motion limits for the virtual vehicle / maneuvers
     transit_speed_mps: float = 8.0        # max drone speed along a rotation arc
+    # About-face: both drones yaw 180 deg in place (cameras with them) and the eyes swap drones,
+    # which is a 180 deg rotation without flying. Yaw rate as ArduCopter's ATC_SLEW_YAW default.
+    about_face_rate_dps: float = 60.0
+    about_face_accel_dps2: float = 120.0
+    about_face_recalibrate: bool = True   # compass error usually depends on heading
     # R8 options, off by default (docs/maneuvers.md): ramp rotations and transit baseline
     # changes up and down within these accelerations (ArduCopter's WPNAV_ACCEL default is
     # 2.5 m/s^2) with the arc speed capped by centripetal acceleration, and send the slot

@@ -108,6 +108,7 @@ so Start reaches stereo in about a second instead of about 50 s.
 | LT / RT | I / K | camera pitch down / up |
 | LB / RB | Q / E | rotate −45° / +45° |
 | D-pad ← / → | Z / C | rotate −90° / +90° |
+| Left stick click | B | about-face: both drones turn 180° in place and the eyes swap drones (docs/about-face.md) |
 | D-pad ↑ / ↓ | ↑ / ↓ | baseline +5 / −5 m (live) |
 | Y / A | PgUp / PgDn | baseline +25 / −25 m (maneuver) |
 | Start / Back | Enter / Backspace | launch & assemble / recover & land |
@@ -162,7 +163,8 @@ simulated 0.03° error.
 ```
 
 Velocities (`v_forward`, `v_right`, `v_up`) stay in effect until changed. `rotate_deg`
-(signed, + = clockwise), `baseline_m`, `view_pitch_deg`, `start`, `recover` and `resume`
+(signed, + = clockwise), `baseline_m`, `view_pitch_deg`, `start`, `recover`, `resume` and
+`about_face` (both drones turn 180° in place and the eyes swap drones: docs/about-face.md)
 each fire once. The baseline is also capped by the view (`docs/baseline-cap.md`): near
 terrain narrows it live, in stereo, and it widens back to the pilot's target as the view
 opens up (`--no-view-cap` to turn off). If the view is too near even at the 50 m minimum

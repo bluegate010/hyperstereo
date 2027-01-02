@@ -34,7 +34,7 @@ import numpy as np
 from .config import Config
 from .controller import FORMATION_MODES, FormationController, Mode, PilotInput
 
-ONE_SHOT = {"rotate_deg", "baseline_m", "view_pitch_deg", "start", "recover", "resume"}
+ONE_SHOT = {"rotate_deg", "baseline_m", "view_pitch_deg", "start", "recover", "resume", "about_face"}
 
 
 # ---------------------------------------------------------------------- scenario
@@ -95,6 +95,11 @@ def _terrain():
 SITL_POS_LAG_S = 0.03
 
 
+def _view_epoch(fr):
+    """Frames with the same calibration and facing (about-faces swap the eyes)."""
+    return fr["cal_count"], fr.get("face_count", 0)
+
+
 def _pose_at(hist, t):
     """Camera pose at time t, interpolated from (time, CameraPose) history (clamped to it)."""
     from .sim import CameraPose
@@ -145,7 +150,8 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
             # What the stereo matcher would measure: disparities of the current (rectified)
             # view at the current RTK baseline, turned into a cap.
             next_cap = t + VIEW_CAP_PERIOD_S
-            c0, c1 = backend.camera_poses()
+            cp = backend.camera_poses()
+            c0, c1 = cp[ctrl.eyes[0]], cp[ctrl.eyes[1]]     # left eye, right eye
             b_est = float(np.linalg.norm(states[0].pos - states[1].pos))
             disp = sensor.disparities(c0.pos, cam_rotation(c0.yaw_deg, c0.pitch_deg, c0.roll_deg), c1.pos)
             cap_meas = baseline_cap(disp, b_est, cfg.camera.width, cfg.comfort, cfg.controller.view_cap_masked_frac)
@@ -156,7 +162,8 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
         backend.step(dt, out.left, out.right)
         pl, pr = backend.true_positions()
         cams = backend.camera_poses()
-        pose_hist.append((t, cams[1]))
+        el, er = out.eyes                                   # drone feeding each eye
+        pose_hist.append((t, cams[er]))
         f = out.formation
         rows.append({
             "t": round(t, 3), "mode": out.mode.value, "alpha": round(out.stereo_alpha, 3),
@@ -172,9 +179,9 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
                for a, v in zip("xyz", st.pos)},
             **{f"v{n}_{a}": round(float(v), 3) for n, st in (("l", states[0]), ("r", states[1]))
                for a, v in zip("xyz", st.vel)},
-            "cam_dyaw": round(float(((cams[1].yaw_deg - cams[0].yaw_deg + 180) % 360) - 180), 3),
-            "cam_dpitch": round(cams[1].pitch_deg - cams[0].pitch_deg, 3),
-            "cam_droll": round(cams[1].roll_deg - cams[0].roll_deg, 3),
+            "cam_dyaw": round(float(((cams[er].yaw_deg - cams[el].yaw_deg + 180) % 360) - 180), 3),
+            "cam_dpitch": round(cams[er].pitch_deg - cams[el].pitch_deg, 3),
+            "cam_droll": round(cams[er].roll_deg - cams[el].roll_deg, 3),
             "yaw_cal": int(out.yaw_calibrated),
             "baseline_goal": round(out.baseline_goal_m, 2),
             "view_cap": round(out.view_cap_m, 2) if np.isfinite(out.view_cap_m) else "",
@@ -189,11 +196,12 @@ def fly(scn: Scenario, cfg: Config, frame_fps: float, backend=None):
                 "baseline_est": float(np.linalg.norm(states[0].pos - states[1].pos)),
                 "agl_est": float((states[0].pos[2] + states[1].pos[2]) / 2),
                 "heading": f.heading_deg,
-                "poses": [asdict(cams[0]), asdict(_pose_at(pose_hist, t - skew - (
+                "poses": [asdict(cams[el]), asdict(_pose_at(pose_hist, t - skew - (
                     skew_rng.normal(0.0, jitter) if jitter > 0 else 0.0)))],
                 "est": [{"pos": s.pos.tolist(), "yaw": (s.cam_yaw_deg + c) % 360.0, "pitch": s.cam_pitch_deg,
-                         "roll": s.cam_roll_deg} for s, c in zip(states, out.yaw_corr_deg)],
-                "yaw_cal": out.yaw_calibrated, "cal_count": out.cal_count,
+                         "roll": s.cam_roll_deg}
+                        for s, c in ((states[i], out.yaw_corr_deg[i]) for i in (el, er))],
+                "yaw_cal": out.yaw_calibrated, "cal_count": out.cal_count, "face_count": out.face_count,
             })
         if out.land_now:
             backend.land()
@@ -295,8 +303,8 @@ def _render_chunk(args):
             imgs.append(img); rngs.append(rg); Rs.append(R); ps.append(np.array(p["pos"]))
         calibrated = _W["yaw_ref"] in ("calib", "track") and fr["yaw_cal"]
         known = 0.0 if calibrated else None  # gimbals already corrected
-        if fr["cal_count"] != cal_id:   # new calibration: rebuild the drift tracker's cloud
-            cal_id = fr["cal_count"]
+        if _view_epoch(fr) != cal_id:   # new calibration or about-face: rebuild the drift tracker's cloud
+            cal_id = _view_epoch(fr)
             tracker.reset()
         if fr["alpha"] == 0.0:
             rect.reset()  # don't smooth stereo estimates with 2D frames (gimbals may be panned or slewing)
@@ -349,7 +357,7 @@ def render_frames(frames, cfg: Config, outdir: Path, workers: int, yaw_ref: str 
     # carry state from frame to frame, built from the first stereo frame after calibration.
     groups: list[list] = []
     for it in items:
-        if not groups or groups[-1][-1][1]["cal_count"] != it[1]["cal_count"]:
+        if not groups or _view_epoch(groups[-1][-1][1]) != _view_epoch(it[1]):
             groups.append([])
         groups[-1].append(it)
     groups.sort(key=len, reverse=True)
