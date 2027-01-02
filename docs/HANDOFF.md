@@ -59,6 +59,7 @@ The project plan has six phases:
 | `docs/eval-baseline-500m.md` | Long-baseline evaluation |
 | `docs/yaw-calibration.md` | Yaw calibration without terrain data: design and results |
 | `docs/frame-sync.md` | Timing skew between the two video streams (R6) |
+| `docs/maneuvers.md` | Faster maneuvers (R8) and calibrating on the move |
 
 How to run everything is in `README.md`.
 
@@ -102,7 +103,8 @@ How to run everything is in `README.md`.
 | Sim airspeed (15 m/s) is a typical figure | No airframe chosen yet; SITL's quad is 10.5 m/s | Set `max_airspeed_mps` from the real drone |
 | Drift tracker runs only in the offline pipeline | Not in the live viewer or a real-time path yet; untested on views with few distant features | Port to companion computer |
 | Calibration needs RTK and gimbal yaw repeatability ≤0.05° between 0° and 90° pan | Without them calibration is worse than none | Hardware selection |
-| Calibration waits for the drones to stop | Costs 1.3–3.5 s per maneuver on ArduCopter (sightings in motion were biased) | Calibrate on the move with time sync |
+| Calibration in motion assumes a known position lag and ~10 ms timing | 30 ms measured on SITL; real hardware needs its own figure, and strobe detections need timestamps | Measure in Phase 2 |
+| Rotations in wind are limited by the upwind drone's airspeed | A 180° turn at 100 m still takes 35 s on SITL in 6 m/s wind | Choose the rotation direction, or slower arcs only upwind |
 | Stereo mask validated only on rendered terrain | Real video (noise, blur, exposure mismatch, water, moving trees) may match worse; the "textured but unmatched = near" rule needs checking on footage | Phase 2 |
 | Live viewer needs a fast browser for the stereo mask | Masks arrive after one round trip (readback + 37 ms matching). In headless software GL (~6 fps) the round trip was ~1 s and the flat-ground fallback showed 44% of the time | Test on a real GPU; a GPU-side matcher if needed |
 | Baseline cap fraction (60% of the frame) is a guess | Sets how far the formation narrows near terrain | Headset trials; maybe a pilot setting |
@@ -168,10 +170,11 @@ How to run everything is in `README.md`.
   Details: `docs/baseline-cap.md`.
 - **Speed leash. Done, checked on SITL** (on by default, `--no-speed-leash`). When a drone
   trails its slot by more than 25 m along the direction of travel (headwind, weak battery),
-  the formation slows, to a stop at 40 m. It also caps the speed at 85% of what the drones
-  achieve, creeping back up at 0.01 m/s², and pinned while the baseline changes, so they keep
-  spare speed for sideways moves. The HUD shows `SPEED n%`. SITL, 6 m/s into a 6 m/s wind:
-  the drones fell 559 m behind before, now at most 25 m; separation error in stereo was up
+  the formation slows, to a stop at 40 m. It also measures the drones' top speed (10 s
+  averages, taken only while they trail and hold steady) and caps the formation at 85% of
+  it, held through baseline changes and relaxing at 0.01 m/s² once they keep up, so they
+  keep spare speed for sideways moves. The HUD shows `SPEED n%`. SITL, 6 m/s into a 6 m/s
+  wind: the drones fell 559 m behind before, now at most 29 m; separation error in stereo was up
   to 48 m before, now 1.7 m. Into the wind they fly 4.4 m/s (4.6 m/s flat out). The
   built-in sim now has an airspeed limit (quadratic drag; 15 m/s default, `--max-airspeed
   10.5` to match SITL) and shows the same failure and fix. Sim results quoted elsewhere
@@ -189,9 +192,11 @@ How to run everything is in `README.md`.
   draws the right eye with its correction, and fades to 2D on lost lock (J knocks the
   gimbal to test it). Its frame rate is the mask's (about 10 Hz on a GPU), so lock is
   judged at that rate.
-- **R8.** Faster maneuvers: tune transit speed and settle tolerances against ArduCopter
-  (WPNAV speeds, climb rate), and consider rotating while keeping one camera's 2D view
-  steady (the "pivot" option).
+- **R8.** Done (docs/maneuvers.md): calibrating on the move plus a gimbal pre-pan cut the
+  tour's stereo gaps by 4 s in the sim and 3.6 s on SITL. Acceleration-limited transit and
+  velocity feed-forward were tried and left as options: on SITL they didn't help (wind
+  limits the upwind drone; guided mode overshot). Pivot rotation was considered and not
+  built: twice the distance per degree for a cosmetic 2D benefit.
 
 ### Toward hardware (Phases 1–3)
 

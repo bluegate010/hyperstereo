@@ -15,6 +15,16 @@ class ControllerConfig:
 
     # Motion limits for the virtual vehicle / maneuvers
     transit_speed_mps: float = 8.0        # max drone speed along a rotation arc
+    # R8 options, off by default (docs/maneuvers.md): ramp rotations and transit baseline
+    # changes up and down within these accelerations (ArduCopter's WPNAV_ACCEL default is
+    # 2.5 m/s^2) with the arc speed capped by centripetal acceleration, and send the slot
+    # velocity as feed-forward with each position setpoint. On ArduCopter SITL they didn't
+    # shorten maneuvers: in wind the upwind drone can't fly the arc anyway (a lagging drone
+    # cutting the corner is faster), and guided-mode tracking overshot when the slots braked.
+    transit_profile: bool = False
+    transit_accel_mps2: float = 2.5
+    transit_centripetal_mps2: float = 2.5
+    velocity_ff: bool = False
     max_yaw_rate_dps: float = 30.0
     baseline_rate_mps: float = 6.0        # rate of change of B during transit
     live_baseline_rate_mps: float = 0.5   # small B tweaks allowed while in stereo
@@ -76,6 +86,19 @@ class ControllerConfig:
     calib_pos_tol_m: float = 3.0          # take sightings only with each drone this close to its slot
     calib_vel_tol_mps: float = 0.5        # ... and moving this slowly (estimate lag biases the bearing)
     calib_timeout_s: float = 30.0         # give up and keep the previous calibration
+    # Calibrate on the move: sight while the drones are still closing on their slots, with
+    # each position extrapolated to the flash time (pos + vel * calib_lag_s; the autopilot's
+    # position lags truth by about calib_lag_s). What remains is the relative motion across
+    # the line between the drones times the timing error, so sight only while that's small.
+    calib_on_move: bool = True
+    calib_prepan_s: float = 1.0           # R8: start the sighting pan this long before transit ends
+    calib_lag_s: float = 0.0
+    calib_move_pos_tol_m: float = 25.0    # each drone this close to its slot (other strobe in view)
+    # Bearing error from motion = (relative velocity across the line of sight) x (timing error
+    # between position and flash) / B. Sight only while that stays within calib_move_budget_deg
+    # for a timing error of calib_time_sync_s (1.75 m/s at 50 m, 7 m/s at 200 m).
+    calib_time_sync_s: float = 0.01
+    calib_move_budget_deg: float = 0.02
     calib_interval_s: float = 0.0         # >0: leave stereo to recalibrate after this long (heading drift)
 
     # Safety

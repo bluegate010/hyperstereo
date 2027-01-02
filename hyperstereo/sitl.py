@@ -29,6 +29,7 @@ from .sim import CameraPose, GimbalModel
 R_EARTH = 6378137.0
 # Ignore velocity, acceleration and yaw-rate fields; use position + yaw.
 TYPE_MASK_POS_YAW = 0b0000_1001_1111_1000
+TYPE_MASK_POS_VEL_YAW = 0b0000_1001_1100_0000   # position + velocity feed-forward + yaw
 
 
 @dataclass
@@ -193,7 +194,8 @@ class SitlBackend:
             lat, lon = self._latlon(sp.pos)
             v.conn.mav.set_position_target_global_int_send(
                 0, v.conn.target_system, v.conn.target_component, mav.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                TYPE_MASK_POS_YAW, lat, lon, float(sp.pos[2] - v.launch[2]), 0, 0, 0, 0, 0, 0,
+                TYPE_MASK_POS_VEL_YAW, lat, lon, float(sp.pos[2] - v.launch[2]),
+                float(sp.vel[0]), float(sp.vel[1]), float(-sp.vel[2]), 0, 0, 0,
                 math.radians(sp.yaw_deg), 0)
             v.gimbal.step(dt, sp.gimbal_yaw_deg, sp.gimbal_pitch_deg,
                           v.rates if v.rates is not None else np.zeros(3),

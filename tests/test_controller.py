@@ -206,9 +206,11 @@ def test_calibration_times_out_without_sightings():
 
 
 def test_calibration_waits_until_drones_are_settled():
-    """Sightings taken while the drones are still converging on their slots are biased by
-    position-estimate lag (seen on ArduCopter SITL), so none may be used until they're still."""
+    """Without calibrate-on-the-move: sightings taken while the drones are still converging
+    on their slots are biased by position-estimate lag (seen on ArduCopter SITL), so none
+    may be used until they're still."""
     cfg = Config().controller
+    cfg.calib_on_move = False
     ctrl = FormationController(cfg, np.array([0.0, -5.0, 0.0]), np.array([0.0, 5.0, 0.0]), baseline_m=50.0)
     ctrl.mode = Mode.CALIBRATING
     ctrl._arrived("test")
@@ -222,6 +224,43 @@ def test_calibration_waits_until_drones_are_settled():
         out = ctrl.update(t, 0.02, PilotInput(), states)
         t += 0.02
     assert out.mode == Mode.CALIBRATING and not out.yaw_calibrated
+    assert ctrl.cal_samples == ([], [])
+
+
+def _sight_in_motion(cfg, vel_l, vel_r, offset=(0.0, 0.0), seconds=3.0):
+    ctrl = FormationController(cfg, np.array([0.0, -5.0, 0.0]), np.array([0.0, 5.0, 0.0]), baseline_m=50.0)
+    ctrl.mode = Mode.CALIBRATING
+    ctrl._arrived("test")
+    sl, sr = ctrl.formation.slots()
+    pl, pr = sl + np.array([offset[0], 0, 0]), sr + np.array([offset[1], 0, 0])
+    t, out = 0.0, None
+    for _ in range(int(seconds / 0.02)):
+        yl, yr = ctrl._sighting_yaws()
+        states = (VehicleState(pos=pl.copy(), vel=np.array(vel_l, float), cam_yaw_deg=yl,
+                               strobe_bearing_deg=bearing_deg(pl, pr) - 1.0),
+                  VehicleState(pos=pr.copy(), vel=np.array(vel_r, float), cam_yaw_deg=yr,
+                               strobe_bearing_deg=bearing_deg(pr, pl) + 0.5))
+        out = ctrl.update(t, 0.02, PilotInput(), states)
+        if out.mode != Mode.CALIBRATING:
+            break
+        t += 0.02
+    return ctrl, out
+
+
+def test_calibrates_on_the_move_when_the_drones_move_together():
+    """Both drones still 15 m short of their slots and closing at 3 m/s side by side: the
+    bearing between them isn't changing, so sightings count."""
+    cfg = Config().controller
+    ctrl, out = _sight_in_motion(cfg, [3.0, 0, 0], [3.0, 0, 0], offset=(-15.0, -15.0))
+    assert out.yaw_calibrated
+    assert ctrl.yaw_corr[0] == pytest.approx(1.0, abs=1e-6) and ctrl.yaw_corr[1] == pytest.approx(-0.5, abs=1e-6)
+
+
+def test_no_sightings_while_the_drones_move_across_the_line_between_them():
+    cfg = Config().controller
+    ctrl, out = _sight_in_motion(cfg, [3.0, 0, 0], [0.5, 0, 0], offset=(-15.0, 0.0))
+    assert out.mode == Mode.CALIBRATING and ctrl.cal_samples == ([], [])
+    ctrl, out = _sight_in_motion(cfg, [3.0, 0, 0], [3.0, 0, 0], offset=(-30.0, -30.0))   # too far from slots
     assert ctrl.cal_samples == ([], [])
 
 
@@ -391,3 +430,46 @@ def test_speed_ceiling_is_dropped_when_flying_another_way():
     states = perfect_states(ctrl.update(75.0, 0.02, PilotInput(), perfect_states(run_capped(ctrl, lambda t: 1e9, 0.02, 75.0)[0])))
     out = ctrl.update(75.04, 0.02, PilotInput(v_forward=-6.0), states)
     assert not np.isfinite(ctrl.speed_ceiling) and out.speed_frac == 1.0
+
+
+def _rotate_log(**kw):
+    ctrl = make_ctrl(**kw)
+    run_ideal(ctrl, lambda t: PilotInput(start=t < 0.05), 10.0)
+    assert ctrl.mode == Mode.STEREO
+    return ctrl, run_ideal(ctrl, lambda t: PilotInput(rotate_deg=90.0 if t < 10.01 else None), 20.0, t0=10.0)
+
+
+def test_transit_profile_ramps_within_accel_and_stops_on_target():
+    ctrl, log = _rotate_log(transit_profile=True, velocity_ff=True)
+    transit = [(t, o) for t, o in log if o.mode == Mode.TRANSIT]
+    v = np.array([o.left.vel for _, o in transit])
+    acc = np.linalg.norm(np.diff(v, axis=0), axis=1) / 0.02
+    cfg = ctrl.cfg
+    # tangential and centripetal limits combined, with a little finite-difference slack
+    assert acc.max() <= np.hypot(cfg.transit_accel_mps2, cfg.transit_centripetal_mps2) * 1.05
+    assert np.linalg.norm(v[0]) < 0.2 and np.linalg.norm(v[-1]) < 1.0      # starts and ends slow (last tick)
+    assert max(np.linalg.norm(x) for x in v) <= cfg.transit_speed_mps + 1e-6
+    assert ctrl.formation.heading_deg == pytest.approx(90.0)
+
+
+def test_velocity_feed_forward_is_the_slot_velocity():
+    ctrl, log = _rotate_log(velocity_ff=True)
+    t, o = next((t, o) for t, o in log if o.mode == Mode.TRANSIT and np.linalg.norm(o.left.vel) > 1)
+    # on the arc: speed = omega * B/2, perpendicular to the baseline
+    half = ctrl.formation.baseline_m / 2
+    omega = min(np.radians(ctrl.cfg.max_yaw_rate_dps), ctrl.cfg.transit_speed_mps / half)
+    assert np.linalg.norm(o.left.vel) == pytest.approx(omega * half, rel=0.02)
+    # finite difference along the chord: at most half a step (omega * dt / 2) off perpendicular
+    cosang = np.dot(o.left.vel, o.left.pos - o.right.pos) / (np.linalg.norm(o.left.vel) * np.linalg.norm(o.left.pos - o.right.pos))
+    assert abs(cosang) <= omega * 0.02
+    ctrl, log = _rotate_log(velocity_ff=False)
+    assert all(np.linalg.norm(o.left.vel) == 0.0 for _, o in log)
+
+
+def test_gimbals_pan_to_sighting_angles_before_transit_ends():
+    ctrl, log = _rotate_log()
+    i = next(k for k, (_, o) in enumerate(log) if o.mode == Mode.CALIBRATING)
+    before = [o for _, o in log[max(0, i - 40):i] if o.mode == Mode.TRANSIT]
+    assert before and before[-1].sighting
+    yl = before[-1].left.gimbal_yaw_deg
+    assert abs(((yl - (90.0 + 90.0 - ctrl.yaw_corr[0])) + 180) % 360 - 180) < 1e-6   # final heading 90, pan +90

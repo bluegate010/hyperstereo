@@ -91,6 +91,10 @@ def _terrain():
     return _TERRAIN
 
 
+# ArduCopter SITL's position estimate lags SIMSTATE truth by ~30 ms (fit over a tour; docs/maneuvers.md).
+SITL_POS_LAG_S = 0.03
+
+
 def _pose_at(hist, t):
     """Camera pose at time t, interpolated from (time, CameraPose) history (clamped to it)."""
     from .sim import CameraPose
@@ -421,6 +425,17 @@ def main(argv=None):
                     help="don't slow the formation when the drones fall behind their slots")
     ap.add_argument("--max-airspeed", type=float, default=None,
                     help="built-in sim: drones' top airspeed, m/s (default 15; SITL's quad ~10.5)")
+    ap.add_argument("--transit-profile", action="store_true",
+                    help="R8 option: ramp rotations and baseline changes within --transit-accel")
+    ap.add_argument("--velocity-ff", action="store_true",
+                    help="R8 option: send slot velocity as feed-forward with each position setpoint")
+    ap.add_argument("--transit-speed", type=float, default=None, help="max drone speed on a rotation arc, m/s")
+    ap.add_argument("--transit-accel", type=float, default=None, help="R8: tangential acceleration limit, m/s^2")
+    ap.add_argument("--transit-centripetal", type=float, default=None, help="R8: centripetal acceleration limit, m/s^2")
+    ap.add_argument("--no-calib-move", action="store_true",
+                    help="take calibration sightings only once the drones are nearly still")
+    ap.add_argument("--calib-lag-ms", type=float, default=None,
+                    help="position-estimate lag to compensate in moving sightings (default 0 sim, 30 SITL)")
     ap.add_argument("--frame-skew-ms", type=float, default=0.0,
                     help="R6: right video frame captured this much earlier than its left partner")
     ap.add_argument("--frame-jitter-ms", type=float, default=0.0,
@@ -451,6 +466,22 @@ def main(argv=None):
         cfg.sim.max_airspeed_mps = a.max_airspeed
     if a.view_cap_frac is not None:
         cfg.controller.view_cap_masked_frac = a.view_cap_frac
+    if a.transit_profile:
+        cfg.controller.transit_profile = True
+    if a.velocity_ff:
+        cfg.controller.velocity_ff = True
+    if a.transit_speed is not None:
+        cfg.controller.transit_speed_mps = a.transit_speed
+    if a.transit_accel is not None:
+        cfg.controller.transit_accel_mps2 = a.transit_accel
+    if a.transit_centripetal is not None:
+        cfg.controller.transit_centripetal_mps2 = a.transit_centripetal
+    if a.no_calib_move:
+        cfg.controller.calib_on_move = False
+    if a.calib_lag_ms is not None:
+        cfg.controller.calib_lag_s = a.calib_lag_ms / 1000.0
+    elif a.sitl:
+        cfg.controller.calib_lag_s = SITL_POS_LAG_S
     cfg.sim.frame_skew_s = a.frame_skew_ms / 1000.0
     cfg.sim.frame_jitter_s = a.frame_jitter_ms / 1000.0
     if a.compass_drift is not None:

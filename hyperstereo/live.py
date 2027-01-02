@@ -395,7 +395,7 @@ class LiveSession:
         Rs = [cam_rotation(c.yaw_deg, c.pitch_deg, c.roll_deg) for c in cams]
         # During yaw calibration the gimbals pan 90 deg to sight each other's strobe. Like a
         # real ground station, hold the last forward view instead of swinging the 2D feed.
-        if out.mode == Mode.CALIBRATING and self._view_R is not None:
+        if (out.mode == Mode.CALIBRATING or out.sighting) and self._view_R is not None:
             Rs = list(self._view_R)
         else:
             self._view_R = Rs
@@ -607,6 +607,9 @@ def main(argv=None):
         cfg.controller.speed_leash = False
     if a.max_airspeed is not None:
         cfg.sim.max_airspeed_mps = a.max_airspeed
+    if a.sitl:
+        from .runner import SITL_POS_LAG_S
+        cfg.controller.calib_lag_s = SITL_POS_LAG_S
     print("generating terrain...")
     T = Terrain.generate()
     if a.fast_start and a.sitl:

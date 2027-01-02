@@ -118,7 +118,7 @@ class SimVehicle:
             thrust_h = np.zeros(2)
         else:
             err = sp.pos - p_est
-            v_des = self.KP_POS * err
+            v_des = sp.vel + self.KP_POS * err
             hs = np.linalg.norm(v_des[:2])
             if hs > cfg.max_h_speed_mps:
                 v_des[:2] *= cfg.max_h_speed_mps / hs

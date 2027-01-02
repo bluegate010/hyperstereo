@@ -32,6 +32,16 @@ from .config import ControllerConfig
 from .geometry import Formation, forward_vec, right_vec, step_heading, step_toward, wrap_deg
 
 
+def _profile(rate: float, remaining: float, v_max: float, acc: float, dt: float) -> float:
+    """Signed rate toward `remaining` (same units/s): accelerate at `acc` up to v_max, and
+    brake so it stops where `remaining` runs out."""
+    if remaining == 0.0:
+        return 0.0
+    sgn = 1.0 if remaining > 0 else -1.0
+    want = sgn * min(v_max, float(np.sqrt(2.0 * acc * abs(remaining))))
+    return float(np.clip(want, rate - acc * dt, rate + acc * dt))
+
+
 class Mode(str, Enum):
     IDLE = "IDLE"
     ASSEMBLING = "ASSEMBLING"
@@ -83,6 +93,7 @@ class Setpoint:
     yaw_deg: float
     gimbal_yaw_deg: float           # absolute camera heading
     gimbal_pitch_deg: float
+    vel: np.ndarray = field(default_factory=lambda: np.zeros(3))   # feed-forward, NEU m/s
 
 
 @dataclass
@@ -103,6 +114,7 @@ class Output:
     baseline_goal_m: float = 0.0    # min(pilot target, view cap): what the formation flies to
     speed_frac: float = 1.0         # pilot speed actually flown (1 = unlimited; < 1 = leash)
     lag_m: float = 0.0              # worst drone lag behind its slot along the direction of travel
+    sighting: bool = False          # gimbals panned to sight each other (2D feed not forward)
 
 
 def _bearing(frm: np.ndarray, to: np.ndarray) -> float:
@@ -136,6 +148,11 @@ class FormationController:
         self._a_ach = 0.0   # smoothed along-track acceleration of the drones
         self._b_changing = False
         self.rotate_remaining = 0.0
+        self.omega = 0.0          # current formation yaw rate in transit, deg/s (signed)
+        self.b_rate = 0.0         # current baseline rate in transit, m/s (signed)
+        self._prev_slots = None   # last tick's formation slots, for velocity feed-forward
+        self._sighting = False
+        self._slot_vel = None
         self.baseline_target = self.formation.baseline_m
         self.after_fade_out: Mode = Mode.TRANSIT
         self.waypoints: list[tuple[np.ndarray, np.ndarray]] = []
@@ -271,8 +288,19 @@ class FormationController:
         else:
             self._set_mode(Mode.SETTLING, why)
 
+    def _prepanning(self) -> bool:
+        """Near the end of a transit that will be followed by calibration: pan the gimbals to
+        their sighting angles already (the view is 2D), so sightings can start on arrival."""
+        cfg = self.cfg
+        if self.mode != Mode.TRANSIT or not cfg.calibrate or cfg.calib_prepan_s <= 0:
+            return False
+        t_rot = abs(self.rotate_remaining) / max(abs(self.omega), 1e-3) if self.rotate_remaining else 0.0
+        db = abs(self.baseline_goal() - self.formation.baseline_m)
+        t_b = db / max(abs(self.b_rate), 1e-3) if db > 0 else 0.0
+        return max(t_rot, t_b) <= cfg.calib_prepan_s
+
     def _sighting_yaws(self) -> tuple[float, float]:
-        h, p = self.formation.heading_deg, self.cfg.calib_pan_deg
+        h, p = (self.formation.heading_deg + self.rotate_remaining) % 360.0, self.cfg.calib_pan_deg
         return (h + p) % 360.0, (h - p) % 360.0   # left looks right, right looks left
 
     def _calibrate_step(self, dt: float, states) -> None:
@@ -281,9 +309,21 @@ class FormationController:
         # Sight only when both drones are near their slots and nearly still: on real autopilots
         # the position estimate lags truth in motion (biasing the RTK bearing), and a drone
         # far from its slot isn't abeam, so its strobe can fall outside the detection cone.
-        quiet = all(np.linalg.norm(st.pos - slot) <= cfg.calib_pos_tol_m
-                    and np.linalg.norm(st.vel - self.center_vel) <= cfg.calib_vel_tol_mps
-                    for st, slot in zip(states, self.formation.slots()))
+        if cfg.calib_on_move:
+            # In motion, a timing error dt between position and flash biases the bearing by
+            # (relative velocity across the line) * dt / B; common motion cancels.
+            d = (states[1].pos - states[0].pos)[:2]
+            u = d / max(np.linalg.norm(d), 1e-6)
+            dv = (states[1].vel - states[0].vel)[:2]
+            across = abs(dv[0] * u[1] - dv[1] * u[0])
+            max_across = np.radians(cfg.calib_move_budget_deg) * np.linalg.norm(d) / max(cfg.calib_time_sync_s, 1e-6)
+            quiet = across <= max_across and all(
+                np.linalg.norm(st.pos - slot) <= cfg.calib_move_pos_tol_m
+                for st, slot in zip(states, self.formation.slots()))
+        else:
+            quiet = all(np.linalg.norm(st.pos - slot) <= cfg.calib_pos_tol_m
+                        and np.linalg.norm(st.vel - self.center_vel) <= cfg.calib_vel_tol_mps
+                        for st, slot in zip(states, self.formation.slots()))
         if self.cal_phase == "point":
             if quiet and all(abs(wrap_deg(st.cam_yaw_deg - y)) <= cfg.calib_point_tol_deg
                              for st, y in zip(states, self._sighting_yaws())):
@@ -293,7 +333,9 @@ class FormationController:
             for i, st in enumerate(states):
                 if st.strobe_bearing_deg is not None:
                     # error = true bearing (RTK) - bearing computed with the estimated attitude
-                    expected = _bearing(st.pos, states[1 - i].pos)
+                    lag = cfg.calib_lag_s
+                    o = states[1 - i]
+                    expected = _bearing(st.pos + st.vel * lag, o.pos + o.vel * lag)
                     self.cal_samples[i].append(wrap_deg(expected - st.strobe_bearing_deg))
             n = [len(x) for x in self.cal_samples]
             if self.cal_dwell >= cfg.calib_dwell_s and min(n) >= cfg.calib_min_samples:
@@ -463,9 +505,27 @@ class FormationController:
         elif self.mode == Mode.TRANSIT:
             half = max(f.baseline_m / 2.0, 1.0)
             omega = min(np.degrees(cfg.transit_speed_mps / half), cfg.max_yaw_rate_dps)
-            h, self.rotate_remaining = step_heading(f.heading_deg, self.rotate_remaining, omega * dt)
             goal = self.baseline_goal()
-            b = step_toward(f.baseline_m, goal, cfg.baseline_rate_mps * dt)
+            if cfg.transit_profile:
+                # Ramp up, cruise, and brake to stop exactly on target, within the drones'
+                # tangential and centripetal acceleration limits.
+                omega = min(omega, np.degrees(np.sqrt(cfg.transit_centripetal_mps2 / half)))
+                alpha = np.degrees(cfg.transit_accel_mps2 / half)
+                self.omega = _profile(self.omega, self.rotate_remaining, omega, alpha, dt)
+                h, self.rotate_remaining = step_heading(f.heading_deg, self.rotate_remaining, abs(self.omega) * dt)
+                # Each drone moves half the baseline change.
+                self.b_rate = _profile(self.b_rate, goal - f.baseline_m, cfg.baseline_rate_mps,
+                                       2.0 * cfg.transit_accel_mps2, dt)
+                b = step_toward(f.baseline_m, goal, abs(self.b_rate) * dt)
+                if b == goal:
+                    self.b_rate = 0.0
+                if self.rotate_remaining == 0.0:
+                    self.omega = 0.0
+            else:
+                h, self.rotate_remaining = step_heading(f.heading_deg, self.rotate_remaining, omega * dt)
+                b = step_toward(f.baseline_m, goal, cfg.baseline_rate_mps * dt)
+                self.omega = omega if self.rotate_remaining else 0.0   # for the gimbal pre-pan
+                self.b_rate = cfg.baseline_rate_mps if b != goal else 0.0
             f = f.moved(heading_deg=h, baseline_m=b)
             if self.rotate_remaining == 0.0 and b == goal:
                 self._arrived("maneuver complete")
@@ -526,7 +586,9 @@ class FormationController:
                         land_now = True
                         self._set_mode(Mode.LANDED, "over launch point, handing to LAND")
 
-        return Output(*self._setpoints(states), mode=self.mode, stereo_alpha=self.alpha,
+        sps = self._setpoints(states)
+        self._feed_forward(sps, dt)
+        return Output(*sps, mode=self.mode, stereo_alpha=self.alpha, sighting=self._sighting,
                       mono_source=self.mono_source, formation=self.formation, land_now=land_now,
                       events=self._drain_events(), yaw_corr_deg=tuple(float(c) for c in self.yaw_corr),
                       yaw_calibrated=self.yaw_calibrated, cal_count=self.cal_count,
@@ -552,10 +614,26 @@ class FormationController:
         # Gimbal yaw commands subtract each camera's calibrated yaw error, so the cameras
         # physically point where intended.
         gy = [(final_heading - c) % 360.0 for c in self.yaw_corr]
-        if self.mode == Mode.CALIBRATING and self.cal_phase in ("point", "measure"):
+        self._sighting = (self.mode == Mode.CALIBRATING and self.cal_phase in ("point", "measure")) \
+            or self._prepanning()
+        if self._sighting:
             gy, pitch = list(self._sighting_yaws()), 0.0
         return (Setpoint(np.asarray(pl, float), f.heading_deg, gy[0], pitch),
                 Setpoint(np.asarray(pr, float), f.heading_deg, gy[1], pitch))
+
+    def _feed_forward(self, sps, dt) -> None:
+        """Slot velocity (finite difference) as feed-forward, so the autopilot flies the moving
+        slot instead of chasing it (a P loop on position alone trails by v / Kp)."""
+        slots = [sp.pos.copy() for sp in sps] if self.mode in FORMATION_MODES and self.mode != Mode.HOLD else None
+        self._slot_vel = None
+        if slots is not None and self._prev_slots is not None and dt > 0:
+            vs = [(p - q) / dt for p, q in zip(slots, self._prev_slots)]
+            if all(np.linalg.norm(v) < 20.0 for v in vs):      # not a jump (mode change, new plan)
+                self._slot_vel = vs
+                if self.cfg.velocity_ff:
+                    for sp, v in zip(sps, vs):
+                        sp.vel = v
+        self._prev_slots = slots
 
     def _drain_events(self) -> list[str]:
         e, self._events = self._events, []

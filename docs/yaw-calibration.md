@@ -18,7 +18,8 @@ already 2D), the controller enters a new **CALIBRATING** state:
 
 1. The left camera pans 90° right and the right camera pans 90° left, so each one sees
    the other drone's strobe.
-2. Once both drones are within 3 m of their slots and moving under 0.5 m/s, then for 1 s
+2. Once both drones are within 25 m of their slots and their relative velocity across the
+   line between them is small enough (calibrating on the move, below), then for 1 s
    (10 strobe flashes), each camera turns the strobe's pixel position into a
    world bearing using its *estimated* attitude. RTK gives the true bearing between the
    drones. The median difference is that camera's yaw error.
@@ -28,6 +29,13 @@ already 2D), the controller enters a new **CALIBRATING** state:
 The stereo pipeline then knows the relative yaw is about 0. The rectifier holds yaw
 fixed and fits only pitch and roll, and convergence places infinity 0.25° in front of
 zero disparity. **No terrain data and no trusted compass are needed.**
+
+**Calibrating on the move** (docs/maneuvers.md): sightings no longer wait for the drones to
+stop. Each position is extrapolated to the flash time (`pos + vel × calib_lag_s`; 30 ms on
+ArduCopter SITL, 0 in the built-in sim), and a sighting counts only while (relative
+velocity across the line between the drones) × (10 ms timing error) ÷ B stays under 0.02°.
+On SITL, calibration after a baseline change now takes 1.0 s instead of 3.3 s. The older
+rule (within 3 m, under 0.5 m/s) is `--no-calib-move`; the numbers just below are from it.
 
 The gimbals pan while the drones are still closing on their slots, so calibration
 overlaps with settling. In the built-in sim the drones track their slots tightly, and it
@@ -241,7 +249,7 @@ the cloud covers less of the frame.
   with few distant features.
 - **Measure real drift and gimbal pan repeatability early (Phase 2).** One drone, a
   strobe on a surveyed ground point, repeated sightings at 0° and 90° pan over 10 minutes.
-- **Calibrate on the move.** Waiting for the drones to stop costs 1.3–3.5 s per maneuver on
+- **Calibrate on the move.** Done (docs/maneuvers.md). Was: waiting for the drones to stop cost 1.3–3.5 s per maneuver on
   ArduCopter. With time-synchronised position and video (and position-estimate lag
   compensated), sightings could be taken during the final approach instead.
 - **Make the infinity margin adaptive.** Grow it with time since calibration (from
