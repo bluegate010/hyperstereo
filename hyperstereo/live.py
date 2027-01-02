@@ -45,7 +45,8 @@ import numpy as np
 from .camera import cam_rotation, intrinsics, project
 from .config import Config
 from .controller import FormationController, Mode, PilotInput
-from .stereo import RectifyResult, ground_mask_R, small_rotation, stereo_mask
+from .stereo import RectifyResult, ground_disparity, ground_mask_R, small_rotation, stereo_mask
+from .viewcap import baseline_cap_masked
 from .terrain import Terrain
 
 VIEWER_DIR = Path(__file__).parent / "viewer"
@@ -54,6 +55,7 @@ MAX_CLIMB = 2.0      # m/s
 PITCH_RATE = 10.0    # deg/s, full trigger
 ONE_SHOT = {"rotate_deg", "baseline_delta", "start", "recover", "resume"}
 MASK_MODES = ("stereo", "flat", "off")
+MASK_CAP_MAX_AGE_S = 2.0   # use the browser masks' baseline cap while this fresh
 MAX_MASK_PIXELS = 960 * 540
 
 
@@ -100,7 +102,15 @@ class MaskWorker:
         cfg = self.session.cfg
         flat = ground_mask_R(K, w, h, RL, agl, b, cfg.comfort)
         with self.lock:
-            ml, mr, st = stereo_mask(gl, gr, np.eye(3), 0.0, K, cfg.comfort, flat, rect=self._features(gl, gr))
+            ml, mr, st = stereo_mask(gl, gr, np.eye(3), 0.0, K, cfg.comfort, flat, rect=self._features(gl, gr),
+                                     ground_disp=ground_disparity(K, w, h, RL, agl, b))
+        # Baseline cap from this mask (replaces the sim depth sensor while masks keep coming).
+        b_cap = float(np.linalg.norm(np.subtract(hdr["posL"], hdr["posR"])))
+        cc = cfg.controller
+        caps = tuple(baseline_cap_masked(st["cap_disp"], b_cap, w, cfg.comfort, f, st["beyond_frac"])
+                     for f in (cc.view_cap_masked_frac, cc.near_2d_masked_frac))
+        with self.session.lock:
+            self.session.mask_cap = (time.monotonic(), *caps)
         ms = (time.perf_counter() - t0) * 1000
         self.stats["frames"] += 1
         self.stats["ms"].append(ms)
@@ -208,6 +218,8 @@ class LiveSession:
                                         heading_deg=self.heading, baseline_m=self.baseline)
         self.rect_err = np.zeros(3)  # residual rectification error, deg (pitch, yaw, roll)
         self.next_cap = 0.0
+        self.mask_cap = None         # (wall time, cap, near cap) from the latest browser stereo mask
+        self.cap_src = None
         self._view_R = None          # last forward-looking camera rotations (held during calibration)
         self.flags.update(rectify=True, mask=self.default_mask)  # don't let a comparison toggle leak into a new flight
         self.t = 0.0
@@ -299,6 +311,14 @@ class LiveSession:
             c = self.cfg.camera
             self.sensor = ViewSensor(self.terrain, c.hfov_deg, c.width, c.height)
         self.next_cap = self.t + 1.0
+        with self.lock:
+            mc = self.mask_cap
+        if mc is not None and time.monotonic() - mc[0] < MASK_CAP_MAX_AGE_S:
+            # From the browser's stereo masks: the stereo matcher's own disparities, as on hardware.
+            self.cap_src = "mask"
+            self.ctrl.set_view_cap(mc[1], mc[2])
+            return
+        self.cap_src = "sensor"
         c0, c1 = self.backend.camera_poses()
         b_est = float(np.linalg.norm(states[0].pos - states[1].pos))
         disp = self.sensor.disparities(c0.pos, cam_rotation(c0.yaw_deg, c0.pitch_deg, c0.roll_deg), c1.pos)
@@ -336,6 +356,7 @@ class LiveSession:
             "mode": out.mode.value, "alpha": out.stereo_alpha, "mono": out.mono_source,
             "heading": f.heading_deg, "baseline": f.baseline_m, "baseline_target": self.ctrl.baseline_target,
             "view_cap": out.view_cap_m if math.isfinite(out.view_cap_m) else None,
+            "view_cap_src": self.cap_src,
             "speed_frac": out.speed_frac, "lag": out.lag_m,
             "sep": float(np.linalg.norm(pl - pr)), "agl": agl, "view_pitch": self.ctrl.view_pitch,
             "cams": [{"pos": c.pos.tolist(), "R": R.T.flatten().tolist()} for c, R in zip(cams, Rs)],
@@ -440,7 +461,9 @@ def make_app(session: LiveSession, assets: dict[str, bytes], masker: MaskWorker)
     app.router.add_get("/maskstats", maskstats)
 
     async def state(_):   # server clock, e.g. to measure how far a browser's view trails it
-        return web.json_response({"t": session.t, "mode": session.ctrl.mode.value})
+        cap = session.ctrl.view_cap
+        return web.json_response({"t": session.t, "mode": session.ctrl.mode.value,
+                                  "view_cap": cap if math.isfinite(cap) else None, "view_cap_src": session.cap_src})
     app.router.add_get("/state", state)
     app.router.add_static("/static/", VIEWER_DIR)
     return app

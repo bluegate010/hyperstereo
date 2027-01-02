@@ -42,6 +42,23 @@ def baseline_cap(disp_px: np.ndarray, b_meas: float, width: int, comfort: Comfor
     return float(np.quantile(b_i, masked_frac, method="lower"))
 
 
+
+def baseline_cap_masked(disp_px: np.ndarray, b_meas: float, width: int, comfort: ComfortConfig,
+                        masked_frac: float, beyond_frac: float) -> float:
+    """baseline_cap for disparities from the stereo mask (stereo.stereo_mask's "cap_disp").
+
+    There, pixels beyond the limit often carry only a lower bound ("at least at the limit"),
+    so once more than masked_frac of the frame is beyond it, the plain quantile sits at
+    b_meas and never narrows. beyond_frac is the fraction beyond the limit at b_meas; when it
+    is over masked_frac and the quantile says "no narrower", step down in proportion
+    (at most to 95%), to be re-measured at the new baseline.
+    """
+    cap = baseline_cap(disp_px, b_meas, width, comfort, masked_frac)
+    if beyond_frac > masked_frac and cap >= 0.98 * b_meas:
+        cap = b_meas * min(0.95, masked_frac / beyond_frac)
+    return cap
+
+
 class ViewSensor:
     """Sim stand-in for the disparities the stereo matcher measures.
 

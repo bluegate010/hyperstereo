@@ -256,10 +256,21 @@ def ground_mask_R(K, width, height, R, agl_m, baseline_m, comfort: ComfortConfig
     return np.clip((e_lim - elev) / soft_deg + 0.5, 0.0, 1.0)
 
 
+def ground_disparity(K, width, height, R, agl_m, baseline_m) -> np.ndarray:
+    """Disparity (px) each pixel would have if the ground were flat, agl_m below the camera;
+    0 at and above the horizon."""
+    u, v = pixel_grid(width, height, 1)
+    d = pixel_rays(K, R, u, v)
+    down = np.maximum(-d[..., 2], 1e-9)
+    z = (max(agl_m, 1.0) / down) * (d @ R[:, 2])           # depth along the optical axis
+    return np.where(d[..., 2] < 0, K[0, 0] * baseline_m / np.maximum(z, 1e-6), 0.0)
+
+
 def stereo_mask(img_l: np.ndarray, img_r: np.ndarray, H: np.ndarray, shift_px: float, K: np.ndarray,
                 comfort: ComfortConfig, fallback: np.ndarray, margin_deg: float = 0.15, grow_px: int = 4,
                 num_disp: int = 96, soft_px: float = 3.0, min_texture: float = 2.0,
-                rect: RectifyResult | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
+                rect: RectifyResult | None = None,
+                ground_disp: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
     """Mask from the stereo pair's own disparity, with no terrain data and no flat-ground
     assumption.
 
@@ -348,6 +359,7 @@ def stereo_mask(img_l: np.ndarray, img_r: np.ndarray, H: np.ndarray, shift_px: f
     seed = cv2.erode(hard.astype(np.uint8), np.ones((run, 1), np.uint8), anchor=(0, 0),
                      borderType=cv2.BORDER_REPLICATE) > 0
     hard = hard | np.maximum.accumulate(seed, axis=0)
+    final_hard = hard.copy()
     hard = hard.astype(np.uint8)
     if grow_px > 0:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow_px + 1, 2 * grow_px + 1))
@@ -356,9 +368,23 @@ def stereo_mask(img_l: np.ndarray, img_r: np.ndarray, H: np.ndarray, shift_px: f
     if soft_px > 0:
         m = cv2.GaussianBlur(m, (0, 0), soft_px)
     mr = shift_h(m, -(lim_px + shift_px))
+    # Disparity sample for the baseline cap (viewcap.baseline_cap), on every 4th pixel of the
+    # fully searched columns. Pixels the finished mask covers are beyond the limit at this
+    # baseline; their match is often false (ground nearer than the search range aliases to
+    # ~20 px; a quarter of matched pixels at B = 200 m near hills), so they take the larger of
+    # the match, the flat-ground disparity (`ground_disp`, if given) and the limit. Other pixels
+    # keep their match, or count as far (0).
+    sub = (slice(None, None, 4), slice(edge, w - redge, 4))
+    at_lim = lim_px + margin_deg / deg_per_px + shift_px
+    meas = np.where(valid, disp, 0.0)
+    near = np.maximum(meas, at_lim)
+    if ground_disp is not None:
+        near = np.maximum(near, ground_disp + shift_px)
+    cap = np.where(final_hard, near, meas)
     stats = {"valid_frac": float(valid.mean()), "fallback_frac": float((~valid & (fallback > 0.5)).mean()),
              "unmatched_frac": float(unmatched.mean()),
-             "near_features": n_feat}
+             "near_features": n_feat, "cap_disp": cap[sub].ravel(),
+             "beyond_frac": float(final_hard[sub].mean())}
     return m, mr, stats
 
 

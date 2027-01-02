@@ -28,6 +28,37 @@ anything beyond 12 km as far. A pixel that far away allows more than twice the m
 baseline, so it can't bind. It costs about 27 ms; the runner and the live viewer measure
 once a second.
 
+### From the stereo mask itself (live viewer)
+
+The live viewer takes the cap from the stereo masks it already computes on the rendered
+frames, as hardware would, and uses `ViewSensor` only while no fresh mask (under 2 s old)
+has arrived. The HUD marks a sensor cap "(sim)". The matcher can't simply hand over its
+disparities: the near field is far beyond its 80 px search range (ground under the drones
+reads 400+ px at 200 m), so it shows up as unmatched pixels, and a quarter of matched
+pixels near hills are false in-range matches (near ground aliasing to about 20 px). Taken
+at face value, those made the cap 30–85% too wide. So `stereo_mask` returns a sample
+("cap_disp") in which every pixel the finished mask covers counts as at least at the
+limit, and at least the flat-ground disparity for the height above ground
+(`ground_disparity`); other pixels keep their match or count as far. Masked pixels then
+carry only a lower bound, so when more than *f* of the frame is masked,
+`baseline_cap_masked` steps down in proportion to the masked fraction (at most to 95%
+per measurement) and measures again at the new baseline.
+
+Closing the loop offline (render, mask, cap, fly to the cap, repeat) from 200 m, against
+the sensor cap measured at the baseline it settles to:
+
+| View | f = 0.6: settles at (sensor) | f = 0.8: settles at (sensor) |
+|---|---|---|
+| Near hills, n 2000 | 106 (104) | 200 (249) |
+| Hills ahead, n 2400 | 74 (68) | 111 (110) |
+| Wall, 40 m above ground | 26 (26) | 31 (33) |
+| Open, camera 8° down | 119–139, alternating (136) | 200 (323) |
+| Open, n 1000 e 1000 | 200 (190) | 200 (407) |
+
+So within 10% of the sensor cap where it binds, narrowing in steps rather than in one
+measurement. The controller's filtering (below) smooths the steps. In the live viewer the
+cap switches to the mask source within a second of the first mask and follows it.
+
 ## Controller
 
 - **The goal** is the smaller of the pilot's target and the cap. The pilot's target is

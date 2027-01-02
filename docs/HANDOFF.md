@@ -105,7 +105,7 @@ How to run everything is in `README.md`.
 | Stereo mask validated only on rendered terrain | Real video (noise, blur, exposure mismatch, water, moving trees) may match worse; the "textured but unmatched = near" rule needs checking on footage | Phase 2 |
 | Live viewer needs a fast browser for the stereo mask | Masks arrive after one round trip (readback + 37 ms matching). In headless software GL (~6 fps) the round trip was ~1 s and the flat-ground fallback showed 44% of the time | Test on a real GPU; a GPU-side matcher if needed |
 | Baseline cap fraction (60% of the frame) is a guess | Sets how far the formation narrows near terrain | Headset trials; maybe a pilot setting |
-| View cap measured by a sim depth sensor | On hardware it should come from the stereo mask's disparities; the live viewer doesn't use its masks for the cap yet | Companion computer |
+| View cap in the batch runner comes from a sim depth sensor | The live viewer takes it from its own stereo masks (`baseline_cap_masked`); the runner still uses `ViewSensor`, which is faster for long flights | Companion computer |
 | No terrain following | Flying at a fixed height toward rising ground would hit it; the cap only narrows the stereo | Terrain-following altitude from a rangefinder |
 | Comfort limits are model guesses (3.6° crossed-disparity limit, 0.25° vertical) | Every comfort number depends on them | R0 |
 | The live viewer doesn't run the real feature rectifier | Image lock isn't checked live; rectification error is simulated (about 0.03°) | Offline runner covers it |

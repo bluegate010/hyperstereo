@@ -120,3 +120,27 @@ def test_fast_start_reaches_stereo_quickly_then_runs_in_real_time(terrain):
     finally:
         s.stop.set()
         th.join(timeout=2)
+
+
+def test_mask_worker_sets_the_view_cap_from_the_stereo_mask(terrain):
+    """A mask frame of a near, steep view gives a cap below the current baseline, and the
+    session uses it in place of the sim depth sensor while it is fresh."""
+    import struct
+    from hyperstereo.camera import cam_rotation, intrinsics
+    from hyperstereo.geometry import right_vec
+    from hyperstereo.live import MaskWorker, pack
+    cfg = Config()
+    s = LiveSession(cfg, sitl=False, heading=0.0, baseline=200.0, terrain=terrain)
+    w, h, B = 240, 135, 200.0
+    K = intrinsics(w, h, 60.0)
+    R = cam_rotation(0.0, -3.0, 0.0)
+    c = np.array([2000.0, 0.0, 100.0])
+    pl, pr = c - right_vec(0.0) * B / 2, c + right_vec(0.0) * B / 2
+    gray = lambda img: np.flipud((img.mean(axis=2) * 255).clip(0, 255).astype(np.uint8))
+    il, _ = terrain.render(pl, R, K, w, h)
+    ir, _ = terrain.render(pr, R, K, w, h)
+    s.mask_ctx = (100.0, B)
+    hdr = {"id": 1, "w": w, "h": h, "hfov": 60.0, "RL": R.T.tolist(), "posL": pl.tolist(), "posR": pr.tolist()}
+    MaskWorker(s, check=False).compute(pack(hdr, gray(il), gray(ir)))
+    _, cap, near = s.mask_cap
+    assert 60.0 < cap < 170.0 and cap <= near
